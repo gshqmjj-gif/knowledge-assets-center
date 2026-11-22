@@ -360,5 +360,54 @@ def git_log_cmd(
         table.add_row(c["hash"], c["date"], c["author"], c["message"])
     console.print(table)
 
+@app.command("wechat-sync")
+def wechat_sync_cmd(
+    action: str = typer.Argument("status", help="操作类型: status (状态), scan (立即扫描), start (启动前台监听)"),
+    inbox: Optional[str] = typer.Option(None, "--inbox", help="手动投递文件路径 (.webloc, .url, .txt, .html)")
+):
+    """
+    💬 微信收藏夹自动连接与智能结构化入库
+    """
+    from core.wechat_sync import WeChatSyncManager
+    sync_mgr = WeChatSyncManager(pm, dispatcher, git_mgr)
+
+    if action == "status":
+        st = sync_mgr.get_status()
+        console.print(Panel(
+            f"[bold green]微信收藏夹自动同步中枢[/bold green]\n"
+            f"• 剪贴板监听: [cyan]{'已开启' if st['watch_clipboard'] else '已关闭'}[/cyan]\n"
+            f"• 投递箱监听: [cyan]{'已开启' if st['watch_inbox'] else '已关闭'}[/cyan]\n"
+            f"• 本地投递箱: [yellow]{st['inbox_path']}[/yellow]\n"
+            f"• 历史已同步: [bold magenta]{st['total_synced']}[/bold magenta] 篇微信文章",
+            title="💬 WeChat Sync Status", border_style="green"
+        ))
+        if st["recent_history"]:
+            t = Table(title="最近微信同步文章", box=box.ROUNDED)
+            t.add_column("标题", style="bold white")
+            t.add_column("渠道", style="cyan")
+            t.add_column("归属资产包", style="yellow")
+            t.add_column("时间", style="dim")
+            for h in st["recent_history"][:5]:
+                t.add_row(h["title"][:25], h["channel"], h["package_name"][:20], h["synced_at"])
+            console.print(t)
+    elif action == "scan":
+        console.print("[bold cyan]🔍 正在扫描剪贴板与微信收藏投递箱...[/bold cyan]")
+        sync_mgr._check_clipboard()
+        sync_mgr._check_inbox_folders()
+        console.print(f"[bold green]✅ 扫描完成！当前已累计同步 {len(sync_mgr.history)} 篇微信收藏。[/bold green]")
+    elif action == "start":
+        console.print("[bold green]🚀 正在启动微信收藏夹前台监听模式 (按 Ctrl+C 退出)...[/bold green]")
+        console.print("📱 在手机或Mac微信中点击「复制链接」或将文章拖入投递箱，即可秒级自动入库。")
+        sync_mgr.start()
+        try:
+            import time
+            while True:
+                time.sleep(1)
+        except KeyboardInterrupt:
+            sync_mgr.stop()
+            console.print("\n[yellow]已停止监听。[/yellow]")
+    else:
+        console.print(f"[bold red]未知操作: {action}[/bold red]。可选操作: status, scan, start")
+
 if __name__ == "__main__":
     app()

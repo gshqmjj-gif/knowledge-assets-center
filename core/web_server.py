@@ -16,6 +16,7 @@ from config import PACKAGES_DIR, PRIMARY_DOMAINS
 from core.agent_exporter import AgentExporter
 from core.git_manager import GitManager
 from core.package_manager import KnowledgePackageManager
+from core.wechat_sync import WeChatSyncManager
 from crawlers.dispatcher import CrawlerDispatcher
 
 logger = logging.getLogger("hermes.web")
@@ -34,6 +35,11 @@ pm = KnowledgePackageManager()
 exporter = AgentExporter(pm)
 git_mgr = GitManager()
 dispatcher = CrawlerDispatcher()
+wechat_sync = WeChatSyncManager(pm, dispatcher, git_mgr)
+
+@app.on_event("startup")
+def startup_wechat_sync():
+    wechat_sync.start()
 
 # 静态资源挂载 (查看关键帧与架构图)
 app.mount("/packages", StaticFiles(directory=str(PACKAGES_DIR)), name="packages")
@@ -111,6 +117,67 @@ class PromotePackageRequest(BaseModel):
     new_sub_name: str
     new_sub_icon: Optional[str] = "📌"
     domain_key: Optional[str] = None
+
+class WeChatToggleRequest(BaseModel):
+    enable: Optional[bool] = None
+    watch_clipboard: Optional[bool] = None
+    watch_inbox: Optional[bool] = None
+
+class WeChatFavoriteRequest(BaseModel):
+    url: Optional[str] = None
+    text: Optional[str] = None
+    channel: Optional[str] = "移动端/快捷指令推送"
+
+class WeChatBatchRequest(BaseModel):
+    urls: Optional[list] = None
+    text: Optional[str] = None
+
+@app.get("/api/wechat/status")
+def wechat_sync_status():
+    return wechat_sync.get_status()
+
+@app.post("/api/wechat/toggle")
+def wechat_sync_toggle(req: WeChatToggleRequest):
+    return wechat_sync.toggle(req.enable, req.watch_clipboard, req.watch_inbox)
+
+@app.post("/api/wechat/favorite")
+def wechat_sync_favorite(req: WeChatFavoriteRequest):
+    import re
+    target_url = req.url
+    if not target_url and req.text:
+        m = re.search(r'https?://mp\.weixin\.qq\.com/s(?:/[a-zA-Z0-9_\-]+|\?[^ \r\n\t\"\'<>]+)', req.text)
+        if m:
+            target_url = m.group(0)
+    if not target_url:
+        raise HTTPException(status_code=400, detail="未检测到有效的微信公众号文章链接")
+    res = wechat_sync.ingest_url(target_url, channel=req.channel or "移动端/快捷指令推送")
+    if not res.get("success"):
+        raise HTTPException(status_code=500, detail=res.get("message", "采集入库失败"))
+    return res
+
+@app.post("/api/wechat/scan")
+def wechat_sync_scan():
+    wechat_sync._check_clipboard()
+    wechat_sync._check_inbox_folders()
+    return wechat_sync.get_status()
+
+@app.post("/api/wechat/batch")
+def wechat_sync_batch(req: WeChatBatchRequest):
+    import re
+    target_urls = req.urls or []
+    if req.text:
+        found = re.findall(r'https?://mp\.weixin\.qq\.com/s(?:/[a-zA-Z0-9_\-]+|\?[^ \r\n\t\"\'<>]+)', req.text)
+        target_urls.extend(found)
+
+    unique_urls = list(dict.fromkeys(target_urls))
+    if not unique_urls:
+        raise HTTPException(status_code=400, detail="未提取到有效的微信文章链接")
+
+    results = []
+    for u in unique_urls:
+        r = wechat_sync.ingest_url(u, channel="批量导入微信收藏")
+        results.append(r)
+    return {"total": len(unique_urls), "results": results}
 
 @app.get("/api/taxonomy")
 def get_taxonomy():
@@ -547,6 +614,12 @@ HTML_DASHBOARD = r"""
 
       <!-- Right Actions & Status Badges -->
       <div class="flex items-center space-x-3 shrink-0 text-xs">
+        <!-- WeChat Favorites Auto-Sync Status Pill -->
+        <button onclick="openWechatSyncModal()" id="wechatSyncNavBtn" class="flex items-center gap-1.5 px-3 py-1.5 rounded-xl text-xs font-medium border border-emerald-800/80 bg-emerald-950/60 text-emerald-300 hover:bg-emerald-900/70 transition shadow" title="点击打开微信收藏夹自动连接中枢">
+          <span id="wechatSyncStatusDot" class="w-2 h-2 rounded-full bg-emerald-400 animate-pulse"></span>
+          <span id="wechatSyncStatusText">微信收藏同步中</span>
+        </button>
+
         <div class="hidden sm:flex items-center gap-2 bg-gray-900 border border-gray-800 px-3 py-1.5 rounded-xl text-gray-300 font-mono">
           <i class="fa-solid fa-cubes text-indigo-400"></i>
           <span id="statPkgCount">0</span> 资产包
@@ -1087,7 +1160,144 @@ HTML_DASHBOARD = r"""
     </div>
   </div>
 
-  <script>
+  <!-- WeChat Favorites Auto-Sync Modal (微信收藏夹自动连接与智能结构化中枢) -->
+  <div id="wechatSyncModal" class="fixed inset-0 bg-black/85 backdrop-blur-md z-50 hidden flex items-center justify-center p-4">
+    <div class="bg-gray-900 border border-gray-700 w-full max-w-4xl max-h-[92vh] rounded-2xl flex flex-col shadow-2xl overflow-hidden">
+      <!-- Modal Header -->
+      <div class="flex justify-between items-center px-6 py-4 border-b border-gray-800 bg-gray-950/90">
+        <div class="flex items-center gap-3">
+          <div class="w-10 h-10 rounded-xl bg-emerald-950/80 border border-emerald-800/80 flex items-center justify-center text-emerald-400 text-xl shadow">
+            <i class="fa-brands fa-weixin"></i>
+          </div>
+          <div>
+            <div class="flex items-center gap-2">
+              <h3 class="text-base font-bold text-white">微信收藏夹自动连接与智能结构化中枢</h3>
+              <span id="modalWechatStatusBadge" class="text-[10px] px-2 py-0.5 rounded-full font-mono bg-emerald-950 text-emerald-400 border border-emerald-800">运行中</span>
+            </div>
+            <p class="text-xs text-gray-400 mt-0.5">手机/Mac 微信收藏即入库 · 正文多模态离线化 · 知识矩阵提炼 · 自动归包与 Git 版本沉淀</p>
+          </div>
+        </div>
+        <button onclick="closeWechatSyncModal()" class="text-gray-400 hover:text-white p-2 rounded-lg bg-gray-800/60 hover:bg-gray-700 transition">
+          <i class="fa-solid fa-xmark text-base"></i>
+        </button>
+      </div>
+
+      <!-- Modal Body -->
+      <div class="p-6 overflow-y-auto space-y-6 flex-1 text-xs text-gray-200">
+        <!-- 1. 三大直连通道控制卡片 -->
+        <div class="grid grid-cols-1 md:grid-cols-3 gap-4">
+          <!-- 通道 1: 隔空剪贴板 -->
+          <div class="bg-gray-950/60 border border-gray-800 p-4 rounded-xl flex flex-col justify-between">
+            <div>
+              <div class="flex items-center justify-between mb-2">
+                <span class="font-bold text-white flex items-center gap-1.5">
+                  <i class="fa-solid fa-clipboard-check text-indigo-400"></i> 通用剪贴板隔空捕获
+                </span>
+                <input type="checkbox" id="checkSyncClipboard" onchange="toggleWechatSetting('clipboard', this.checked)" class="accent-indigo-500 cursor-pointer w-4 h-4" checked>
+              </div>
+              <p class="text-[11px] text-gray-400 leading-relaxed">
+                手机微信点「复制链接」或「收藏」，借助苹果生态通用剪贴板秒级同步至 Mac，后台自动抓取配图并提炼入库。
+              </p>
+            </div>
+            <div class="mt-3 text-[10px] text-indigo-400 font-mono flex items-center gap-1">
+              <i class="fa-solid fa-wifi"></i> 监听中：隔空无感捕获
+            </div>
+          </div>
+
+          <!-- 通道 2: 微信投递箱 -->
+          <div class="bg-gray-950/60 border border-gray-800 p-4 rounded-xl flex flex-col justify-between">
+            <div>
+              <div class="flex items-center justify-between mb-2">
+                <span class="font-bold text-white flex items-center gap-1.5">
+                  <i class="fa-solid fa-box-archive text-emerald-400"></i> 本地微信投递箱
+                </span>
+                <input type="checkbox" id="checkSyncInbox" onchange="toggleWechatSetting('inbox', this.checked)" class="accent-emerald-500 cursor-pointer w-4 h-4" checked>
+              </div>
+              <p class="text-[11px] text-gray-400 leading-relaxed">
+                监控本地目录：直接把微信收藏的文章拖到投递箱或下载目录，自动识别 <code class="text-emerald-400">.webloc / .url / .txt</code> 并解析。
+              </p>
+            </div>
+            <div class="mt-3 text-[10px] text-emerald-400 font-mono truncate" id="labelInboxPath" title="点击可在终端打开">
+              📁 wechat_favorites_inbox
+            </div>
+          </div>
+
+          <!-- 通道 3: 移动端 Webhook -->
+          <div class="bg-gray-950/60 border border-gray-800 p-4 rounded-xl flex flex-col justify-between">
+            <div>
+              <div class="flex items-center justify-between mb-2">
+                <span class="font-bold text-white flex items-center gap-1.5">
+                  <i class="fa-solid fa-bolt text-yellow-400"></i> 移动快捷指令直连
+                </span>
+                <span class="text-[10px] text-emerald-400 font-mono font-bold">API 就绪</span>
+              </div>
+              <p class="text-[11px] text-gray-400 leading-relaxed">
+                iOS 快捷指令 (Shortcuts)：微信文章点击右上角分享 -> 运行「存入知识库」，1 秒直连本地服务结构化。
+              </p>
+            </div>
+            <button onclick="copyWebhookUrl()" class="mt-3 text-[10px] bg-gray-900 hover:bg-gray-800 border border-gray-700 text-gray-300 px-2 py-1 rounded flex items-center justify-between transition">
+              <span class="truncate font-mono">/api/wechat/favorite</span>
+              <span class="text-indigo-400 shrink-0 ml-1"><i class="fa-regular fa-copy"></i> 复制</span>
+            </button>
+          </div>
+        </div>
+
+        <!-- 2. 操作操作栏 -->
+        <div class="bg-gray-950/40 border border-gray-800/80 p-3.5 rounded-xl flex flex-wrap justify-between items-center gap-3">
+          <div class="flex items-center gap-3">
+            <button id="btnToggleDaemon" onclick="toggleWechatDaemon()" class="px-3.5 py-1.5 rounded-lg text-xs font-semibold bg-emerald-600 hover:bg-emerald-500 text-white shadow transition flex items-center gap-1.5">
+              <i class="fa-solid fa-power-off"></i> <span>暂停自动同步</span>
+            </button>
+            <button onclick="triggerWechatScan()" class="px-3 py-1.5 rounded-lg text-xs bg-gray-800 hover:bg-gray-700 text-gray-200 border border-gray-700 transition flex items-center gap-1.5">
+              <i class="fa-solid fa-rotate text-indigo-400"></i> 立即扫描剪贴板与投递箱
+            </button>
+          </div>
+          <div class="text-[11px] text-gray-400 font-mono">
+            已自动同步: <span id="statTotalSynced" class="text-emerald-400 font-bold">0</span> 篇
+          </div>
+        </div>
+
+        <!-- 3. 批量快速补录微信收藏 -->
+        <div class="bg-gray-950/60 border border-gray-800/80 p-4 rounded-xl space-y-2">
+          <div class="flex justify-between items-center">
+            <span class="font-bold text-white flex items-center gap-1.5">
+              <i class="fa-solid fa-list-check text-indigo-400"></i> 批量快速录入微信收藏文章
+            </span>
+            <span class="text-[10px] text-gray-400">一行一条链接，或直接粘贴微信分享文本</span>
+          </div>
+          <textarea id="wechatBatchText" rows="2" placeholder="在此粘贴一条或多条微信公众号文章链接 (https://mp.weixin.qq.com/s/...) ..." class="w-full bg-gray-900 border border-gray-700 rounded-xl px-3 py-2 text-xs text-white focus:outline-none focus:border-indigo-500 font-mono placeholder-gray-500"></textarea>
+          <div class="flex justify-end">
+            <button id="btnSubmitBatch" onclick="submitWechatBatch()" class="btn-gradient px-4 py-1.5 rounded-lg text-xs font-semibold text-white shadow transition flex items-center gap-1.5">
+              <i class="fa-solid fa-arrow-down-to-bracket"></i> 立即批量结构化入库
+            </button>
+          </div>
+        </div>
+
+        <!-- 4. 最近自动同步历史流水 -->
+        <div class="space-y-2">
+          <div class="flex justify-between items-center">
+            <h4 class="font-bold text-white flex items-center gap-1.5">
+              <i class="fa-solid fa-clock-rotate-left text-emerald-400"></i> 最近自动同步流水与归包记录
+            </h4>
+            <span class="text-[10px] text-gray-500 font-mono">自动 Git 版本化提交</span>
+          </div>
+          <div class="bg-gray-950/80 border border-gray-800 rounded-xl overflow-hidden">
+            <div id="wechatHistoryContainer" class="divide-y divide-gray-800/80 max-h-60 overflow-y-auto">
+              <div class="text-center py-8 text-gray-500 text-xs">暂无同步记录，开启后复制微信文章链接即可自动入库</div>
+            </div>
+          </div>
+        </div>
+      </div>
+
+      <!-- Modal Footer -->
+      <div class="px-6 py-3 border-t border-gray-800 bg-gray-950/90 flex justify-between items-center">
+        <span class="text-[11px] text-gray-500">
+          <i class="fa-solid fa-circle-info mr-1"></i> 微信收藏内容将自动完成正文配图本地离线存储，杜绝防盗链与内容失效。
+        </span>
+        <button onclick="closeWechatSyncModal()" class="px-4 py-1.5 rounded-lg text-xs bg-gray-800 hover:bg-gray-700 text-white transition">关闭</button>
+      </div>
+    </div>
+  </div>
     let taxonomyData = null;
     let currentDomain = 'all';
     let currentSubCategory = 'all';
@@ -2615,6 +2825,183 @@ HTML_DASHBOARD = r"""
       }
     }
 
+    // --- 19. 微信收藏夹自动连接与智能结构化中枢 ---
+    let wechatSyncState = null;
+
+    async function openWechatSyncModal() {
+      document.getElementById('wechatSyncModal').classList.remove('hidden');
+      await loadWechatSyncStatus();
+    }
+
+    function closeWechatSyncModal() {
+      document.getElementById('wechatSyncModal').classList.add('hidden');
+    }
+
+    async function loadWechatSyncStatus() {
+      try {
+        const res = await fetch('/api/wechat/status');
+        const data = await res.json();
+        wechatSyncState = data;
+
+        // 更新顶部导航胶囊
+        const navBtn = document.getElementById('wechatSyncNavBtn');
+        const dot = document.getElementById('wechatSyncStatusDot');
+        const text = document.getElementById('wechatSyncStatusText');
+        if (data.is_running) {
+          navBtn.className = 'flex items-center gap-1.5 px-3 py-1.5 rounded-xl text-xs font-medium border border-emerald-800/80 bg-emerald-950/60 text-emerald-300 hover:bg-emerald-900/70 transition shadow cursor-pointer';
+          dot.className = 'w-2 h-2 rounded-full bg-emerald-400 animate-pulse';
+          text.innerText = '微信收藏同步中';
+        } else {
+          navBtn.className = 'flex items-center gap-1.5 px-3 py-1.5 rounded-xl text-xs font-medium border border-gray-700 bg-gray-900 text-gray-400 hover:bg-gray-800 transition shadow cursor-pointer';
+          dot.className = 'w-2 h-2 rounded-full bg-gray-500';
+          text.innerText = '微信收藏已暂停';
+        }
+
+        // 更新弹窗内状态
+        const modalBadge = document.getElementById('modalWechatStatusBadge');
+        const btnDaemon = document.getElementById('btnToggleDaemon');
+        if (data.is_running) {
+          modalBadge.className = 'text-[10px] px-2 py-0.5 rounded-full font-mono bg-emerald-950 text-emerald-400 border border-emerald-800';
+          modalBadge.innerText = '运行中';
+          btnDaemon.className = 'px-3.5 py-1.5 rounded-lg text-xs font-semibold bg-rose-900/80 hover:bg-rose-800 text-rose-200 border border-rose-700/80 shadow transition flex items-center gap-1.5';
+          btnDaemon.innerHTML = '<i class="fa-solid fa-pause"></i> <span>暂停自动同步</span>';
+        } else {
+          modalBadge.className = 'text-[10px] px-2 py-0.5 rounded-full font-mono bg-gray-800 text-gray-400 border border-gray-700';
+          modalBadge.innerText = '已暂停';
+          btnDaemon.className = 'px-3.5 py-1.5 rounded-lg text-xs font-semibold bg-emerald-600 hover:bg-emerald-500 text-white shadow transition flex items-center gap-1.5';
+          btnDaemon.innerHTML = '<i class="fa-solid fa-play"></i> <span>开启自动同步</span>';
+        }
+
+        document.getElementById('checkSyncClipboard').checked = data.watch_clipboard;
+        document.getElementById('checkSyncInbox').checked = data.watch_inbox;
+        document.getElementById('statTotalSynced').innerText = data.total_synced || 0;
+        document.getElementById('labelInboxPath').innerText = '📁 ' + (data.inbox_path || 'wechat_favorites_inbox');
+
+        // 渲染历史列表
+        const histContainer = document.getElementById('wechatHistoryContainer');
+        const historyList = data.recent_history || [];
+        if (historyList.length === 0) {
+          histContainer.innerHTML = '<div class="text-center py-8 text-gray-500 text-xs">暂无同步记录，复制微信文章链接或拖入投递箱即可秒级自动入库</div>';
+        } else {
+          histContainer.innerHTML = historyList.map(h => `
+            <div class="p-3 flex flex-col md:flex-row md:justify-between md:items-center gap-2 hover:bg-gray-900/60 transition text-xs">
+              <div class="space-y-1">
+                <div class="flex items-center gap-2">
+                  <span class="text-emerald-400 font-bold leading-snug">${h.title}</span>
+                  <span class="text-[10px] bg-indigo-950 text-indigo-300 px-1.5 py-0.2 rounded border border-indigo-800/80 font-mono">${h.channel}</span>
+                </div>
+                <div class="text-gray-500 text-[10px] flex items-center gap-3 font-mono">
+                  <span><i class="fa-solid fa-user-pen mr-1"></i>${h.author || '公众号'}</span>
+                  <span><i class="fa-regular fa-clock mr-1"></i>${h.synced_at}</span>
+                  <span class="text-purple-400"><i class="fa-solid fa-code-commit mr-1"></i>${h.commit_hash}</span>
+                  <span class="text-gray-400">[${h.domain_name} > ${h.sub_category_name}]</span>
+                </div>
+              </div>
+              <div class="shrink-0 flex items-center gap-2">
+                <button onclick="closeWechatSyncModal(); selectPackage('${h.package_id}')" class="px-2.5 py-1 bg-gray-800 hover:bg-gray-700 text-gray-200 rounded text-[11px] transition">
+                  检视资产包 <i class="fa-solid fa-arrow-right text-[10px]"></i>
+                </button>
+              </div>
+            </div>
+          `).join('');
+        }
+      } catch (e) {
+        console.error('Failed to load wechat sync status:', e);
+      }
+    }
+
+    async function toggleWechatDaemon() {
+      if (!wechatSyncState) return;
+      const targetState = !wechatSyncState.is_running;
+      try {
+        const res = await fetch('/api/wechat/toggle', {
+          method: 'POST',
+          headers: {'Content-Type': 'application/json'},
+          body: JSON.stringify({ enable: targetState })
+        });
+        const data = await res.json();
+        showToast(targetState ? '微信收藏自动同步服务已开启！' : '微信收藏自动同步已暂停');
+        await loadWechatSyncStatus();
+      } catch (e) {
+        showToast('切换同步状态失败: ' + e.message, false);
+      }
+    }
+
+    async function toggleWechatSetting(field, val) {
+      const payload = {};
+      if (field === 'clipboard') payload.watch_clipboard = val;
+      if (field === 'inbox') payload.watch_inbox = val;
+      try {
+        await fetch('/api/wechat/toggle', {
+          method: 'POST',
+          headers: {'Content-Type': 'application/json'},
+          body: JSON.stringify(payload)
+        });
+        showToast('同步通道配置已更新');
+        await loadWechatSyncStatus();
+      } catch (e) {
+        showToast('更新通道设置失败: ' + e.message, false);
+      }
+    }
+
+    async function triggerWechatScan() {
+      try {
+        showToast('正在即刻扫描剪贴板与微信投递箱...');
+        const res = await fetch('/api/wechat/scan', { method: 'POST' });
+        const data = await res.json();
+        showToast(`扫描完成！当前已沉淀 ${data.total_synced} 篇微信知识资产`);
+        await loadWechatSyncStatus();
+        await loadTaxonomy();
+        await loadPackages();
+      } catch (e) {
+        showToast('扫描出错: ' + e.message, false);
+      }
+    }
+
+    async function submitWechatBatch() {
+      const input = document.getElementById('wechatBatchText');
+      const text = input.value.trim();
+      const btn = document.getElementById('btnSubmitBatch');
+      if (!text) {
+        alert('请输入或粘贴微信文章链接');
+        return;
+      }
+      btn.disabled = true;
+      btn.innerHTML = '<i class="fa-solid fa-spinner animate-spin"></i> 正在批量抓取与结构化...';
+
+      try {
+        const res = await fetch('/api/wechat/batch', {
+          method: 'POST',
+          headers: {'Content-Type': 'application/json'},
+          body: JSON.stringify({ text })
+        });
+        const data = await res.json();
+        if (res.ok) {
+          showToast(`成功批量结构化入库 ${data.total} 篇微信知识！`);
+          input.value = '';
+          await loadWechatSyncStatus();
+          await loadTaxonomy();
+          await loadPackages();
+        } else {
+          showToast('批量录入失败: ' + (data.detail || '未知错误'), false);
+        }
+      } catch (e) {
+        showToast('批量录入出错: ' + e.message, false);
+      } finally {
+        btn.disabled = false;
+        btn.innerHTML = '<i class="fa-solid fa-arrow-down-to-bracket"></i> 立即批量结构化入库';
+      }
+    }
+
+    function copyWebhookUrl() {
+      const url = window.location.origin + '/api/wechat/favorite';
+      navigator.clipboard.writeText(url).then(() => {
+        showToast('已复制移动端 Webhook 接口地址，可直接填入 iOS 快捷指令！');
+      }).catch(() => {
+        alert(url);
+      });
+    }
+
     // 快捷键支持
     window.addEventListener('keydown', (e) => {
       if (e.key === '/' && document.activeElement.tagName !== 'INPUT') {
@@ -2633,12 +3020,15 @@ HTML_DASHBOARD = r"""
         closeCreatePackageModal();
         closeSplitSourceModal();
         closePromotePackageModal();
+        closeWechatSyncModal();
       }
     });
 
     window.onload = async () => {
       await loadTaxonomy();
       await loadPackages();
+      await loadWechatSyncStatus();
+      setInterval(loadWechatSyncStatus, 15000);
     };
   </script>
 </body>
