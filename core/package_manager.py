@@ -14,6 +14,7 @@ import yaml
 from config import PRIMARY_DOMAINS, PACKAGES_DIR, resolve_domain, resolve_sub_category, save_custom_domain
 from core.knowledge_distiller import KnowledgeDistiller
 from core.knowledge_merger import KnowledgeMerger
+from core.llm_client import call_llm_json
 from crawlers.base import IngestedItem
 
 logger = logging.getLogger("hermes.package_manager")
@@ -320,30 +321,56 @@ class KnowledgePackageManager:
         dest_src_file.parent.mkdir(parents=True, exist_ok=True)
         shutil.move(str(src_file), str(dest_src_file))
 
-        # 读取 frontmatter 并迁移关联的 keyframes, assets, snippets
+        # 读取 frontmatter 与正文引用并迁移关联的 keyframes, assets, snippets
         content = dest_src_file.read_text(encoding="utf-8")
+        fm = {}
         if content.startswith("---"):
             parts = content.split("---", 2)
             if len(parts) >= 3:
                 fm = yaml.safe_load(parts[1]) or {}
-                for kf in fm.get("keyframes", []):
-                    kf_src = from_dir / kf
-                    if kf_src.exists():
-                        kf_dest = to_dir / "keyframes" / kf_src.name
-                        kf_dest.parent.mkdir(parents=True, exist_ok=True)
-                        shutil.copy2(str(kf_src), str(kf_dest))
-                for ast in fm.get("assets", []):
-                    ast_src = from_dir / ast
-                    if ast_src.exists():
-                        ast_dest = to_dir / "assets" / ast_src.name
-                        ast_dest.parent.mkdir(parents=True, exist_ok=True)
-                        shutil.copy2(str(ast_src), str(ast_dest))
-                for snip in fm.get("snippets", []):
-                    snip_src = from_dir / snip
-                    if snip_src.exists():
-                        snip_dest = to_dir / "snippets" / snip_src.name
-                        snip_dest.parent.mkdir(parents=True, exist_ok=True)
-                        shutil.copy2(str(snip_src), str(snip_dest))
+
+        for kf in fm.get("keyframes", []):
+            kf_src = from_dir / kf
+            if kf_src.exists() and kf_src.is_file():
+                kf_dest = to_dir / "keyframes" / kf_src.name
+                kf_dest.parent.mkdir(parents=True, exist_ok=True)
+                shutil.copy2(str(kf_src), str(kf_dest))
+
+        copied_assets = set()
+        for ast in fm.get("assets", []):
+            ast_src = from_dir / ast
+            if ast_src.exists() and ast_src.is_file():
+                ast_dest = to_dir / "assets" / ast_src.name
+                ast_dest.parent.mkdir(parents=True, exist_ok=True)
+                shutil.copy2(str(ast_src), str(ast_dest))
+                copied_assets.add(ast_src.name)
+            elif (from_dir / "assets").exists():
+                # 兼容前缀形式的 asset 记录（如 assets/wechat_xxx）
+                prefix = Path(ast).name
+                if prefix:
+                    for cand in (from_dir / "assets").iterdir():
+                        if cand.is_file() and cand.name.startswith(prefix) and cand.name not in copied_assets:
+                            ast_dest = to_dir / "assets" / cand.name
+                            ast_dest.parent.mkdir(parents=True, exist_ok=True)
+                            shutil.copy2(str(cand), str(ast_dest))
+                            copied_assets.add(cand.name)
+
+        # 扫描正文中直接引用的本地 assets/ 与 keyframes/ 图片
+        for rel_dir, folder_name in [("assets", "assets"), ("keyframes", "keyframes")]:
+            for fname in re.findall(rf'{rel_dir}/([^\s\)\"\'\>]+)', content):
+                src_media = from_dir / rel_dir / fname
+                if src_media.exists() and src_media.is_file():
+                    dest_media = to_dir / folder_name / src_media.name
+                    dest_media.parent.mkdir(parents=True, exist_ok=True)
+                    if not dest_media.exists():
+                        shutil.copy2(str(src_media), str(dest_media))
+
+        for snip in fm.get("snippets", []):
+            snip_src = from_dir / snip
+            if snip_src.exists() and snip_src.is_file():
+                snip_dest = to_dir / "snippets" / snip_src.name
+                snip_dest.parent.mkdir(parents=True, exist_ok=True)
+                shutil.copy2(str(snip_src), str(snip_dest))
 
         # 迁移对应的知识特征卡片 (knowledge_matrix)
         entity_name = target_source.get("associated_entity")
@@ -522,21 +549,119 @@ class KnowledgePackageManager:
 
         return None
 
-    def _create_independent_package_for_item(self, domain_key: str, sub_id: str, item: IngestedItem) -> str:
+    def _classify_with_llm(self, item: IngestedItem) -> Optional[Dict[str, Any]]:
+        """
+        调用用户已配置的大模型 API 进行语义级精准分类与资产包命名/复用判定。
+        严格校验返回的 domain / sub_category 均合法存在，防止跨领域错配。
+        """
+        meta_dict = getattr(item, "metadata", None)
+        if isinstance(meta_dict, dict) and isinstance(meta_dict.get("_llm_route"), dict):
+            return meta_dict["_llm_route"]
+        taxonomy_lines = []
+        for dom_key, dom_data in PRIMARY_DOMAINS.items():
+            if dom_key == "inbox":
+                continue
+            subs = dom_data.get("sub_categories", {})
+            sub_str = ", ".join(f"{sk}({sv.get('name', sk)})" for sk, sv in subs.items())
+            taxonomy_lines.append(f"- {dom_key} ({dom_data.get('name', dom_key)}): [{sub_str}]")
+
+        pkg_lines = []
+        for p in self.list_packages():
+            pid = p.get("id", "")
+            if pid == "inbox_quick_capture" or p.get("domain") == "inbox":
+                continue
+            pkg_lines.append(
+                f"- id={pid} | domain={p.get('domain')} | sub={p.get('sub_category')} | name={p.get('name')}"
+            )
+
+        system_prompt = (
+            "你是个人知识资产中心的首席知识架构师。\n"
+            "请根据文章内容，将其精准归类到给定知识分类体系（domain 与对应 sub_category），"
+            "并判断它应当合并进已有资产包，还是新建一个专属主题资产包。\n"
+            "严格要求：\n"
+            "1. domain 必须是提供的合法一级领域 key（禁止输出 inbox）。\n"
+            "2. sub_category 必须是所选 domain 下的合法二级子方向 key，严禁跨领域混用。\n"
+            "3. 若现有资产包中有高度同主题/同项目的包（且 domain 一致），填入其 id 到 target_package_id；否则 target_package_id 留空。\n"
+            "4. 若需新建包，给出精炼直观的中文主题包名称 package_name（6-22字）与一句话简介 package_description。\n"
+            "5. 仅输出合法 JSON 对象，不要附加 markdown 解释。"
+        )
+        user_prompt = (
+            f"【可选一级领域与二级子方向】\n"
+            + "\n".join(taxonomy_lines)
+            + f"\n\n【现有正式资产包列表】\n"
+            + ("\n".join(pkg_lines[:80]) if pkg_lines else "(暂无)")
+            + f"\n\n【待归类知识条目】\n"
+            f"标题: {item.title}\n"
+            f"作者/来源: {item.author}\n"
+            f"标签: {', '.join(item.tags[:10])}\n"
+            f"正文节选:\n{item.content_markdown[:1500]}\n\n"
+            "请返回 JSON 格式：\n"
+            '{"domain": "...", "sub_category": "...", "target_package_id": "", "package_name": "...", "package_description": "..."}'
+        )
+
+        res = call_llm_json(system_prompt, user_prompt)
+        if not res or not isinstance(res, dict):
+            return None
+
+        domain = str(res.get("domain", "")).strip()
+        if domain not in PRIMARY_DOMAINS or domain == "inbox":
+            return None
+
+        valid_subs = PRIMARY_DOMAINS[domain].get("sub_categories", {})
+        if not valid_subs:
+            return None
+
+        sub_cat = str(res.get("sub_category", "")).strip()
+        if sub_cat not in valid_subs:
+            # 兜底取该领域下第一个合法二级分类，杜绝跨领域错配
+            sub_cat = next(iter(valid_subs.keys()))
+
+        target_pkg = str(res.get("target_package_id", "") or "").strip()
+        if target_pkg:
+            pkg_meta = self.get_package(target_pkg)
+            if not pkg_meta or pkg_meta.get("domain") != domain or target_pkg == "inbox_quick_capture":
+                target_pkg = ""
+
+        result = {
+            "domain": domain,
+            "sub_category": sub_cat,
+            "target_package_id": target_pkg,
+            "package_name": str(res.get("package_name", "") or "").strip(),
+            "package_description": str(res.get("package_description", "") or "").strip(),
+        }
+        if isinstance(meta_dict, dict):
+            meta_dict["_llm_route"] = result
+        return result
+
+    def _create_independent_package_for_item(
+        self,
+        domain_key: str,
+        sub_id: str,
+        item: IngestedItem,
+        custom_name: Optional[str] = None,
+        custom_description: Optional[str] = None,
+    ) -> str:
         """
         为二级类别下的独立新项目自动创建专属的独立资产包（标签）：
-        智能从标题提炼独立项目名，彻底避免粗暴多项目名拼接
+        智能从大模型结论或标题提炼独立项目名，彻底避免粗暴多项目名拼接
         """
         dom_info = PRIMARY_DOMAINS.get(domain_key, PRIMARY_DOMAINS["inbox"])
         sub_name = dom_info.get("sub_categories", {}).get(sub_id, {}).get("name", sub_id)
 
-        # 提炼项目主体名称
-        title_clean = item.title.strip()
-        # 移除如 "用"、"把"、"附教程"、"史诗级更新" 等常见营销前缀后缀
-        title_clean = re.sub(r'^(用|把|基于|让)\s*', '', title_clean)
-        extracted = re.split(r'[：:—\-|，,]|（|\(|附教程|史诗级', title_clean)[0].strip()
-        if len(extracted) < 2 or len(extracted) > 28:
-            extracted = title_clean[:20].strip()
+        # 优先使用大模型提炼的名称
+        extracted = (custom_name or "").strip()
+        if not extracted or len(extracted) < 2:
+            title_clean = item.title.strip()
+            title_clean = re.sub(r'^(用|把|基于|让)\s*', '', title_clean)
+            extracted = re.split(r'[：:—\-|，,]|（|\(|附教程|史诗级', title_clean)[0].strip()
+            if len(extracted) < 2 or len(extracted) > 28:
+                extracted = title_clean[:20].strip()
+
+        # 若当前子板块下已存在同名资产包，直接复用
+        for p in self.list_packages():
+            if p.get("domain") == domain_key and p.get("sub_category") == sub_id:
+                if (p.get("name") or "").strip().lower() == extracted.lower():
+                    return p.get("id")
 
         # 生成干净 slug
         slug = re.sub(r'[^a-zA-Z0-9_]', '_', item.slug()[:20]).strip('_').lower()
@@ -547,10 +672,11 @@ class KnowledgePackageManager:
             new_pkg_id = f"{new_pkg_id}_{datetime.now().strftime('%H%M%S')}"
 
         pkg_display_name = f"{extracted}"
+        desc = (custom_description or "").strip() or item.summary or f"{dom_info['name']} > {sub_name} 独立子项目知识资产"
         self.create_package(
             package_id=new_pkg_id,
             name=pkg_display_name,
-            description=item.summary or f"{dom_info['name']} > {sub_name} 独立子项目知识资产",
+            description=desc,
             domain=domain_key,
             sub_category=sub_id,
             tags=[dom_info['name'], sub_name, extracted] + item.tags[:3]
@@ -606,7 +732,25 @@ class KnowledgePackageManager:
             # 若属于该子类别下的新独立项目/工具，创建专属独立资产包（标签）
             return self._create_independent_package_for_item(domain_key, sub_id, item)
 
-        # 3. 智能语义加权匹配：先精准识别所属子方向与一级领域
+        # 3. 优先调用已配置的大模型 API 进行语义归类与资产包路由
+        llm_route = self._classify_with_llm(item)
+        if llm_route:
+            if llm_route.get("target_package_id"):
+                return llm_route["target_package_id"]
+            dom_key = llm_route["domain"]
+            sub_id = llm_route["sub_category"]
+            matched_pkg_id = self._find_matching_package_in_sub_category(dom_key, sub_id, item, search_blob)
+            if matched_pkg_id:
+                return matched_pkg_id
+            return self._create_independent_package_for_item(
+                dom_key,
+                sub_id,
+                item,
+                custom_name=llm_route.get("package_name"),
+                custom_description=llm_route.get("package_description"),
+            )
+
+        # 4. 静态语义关键词加权兜底匹配（仅在未启用 LLM 或 API 异常时降级使用）
         best_domain_key = None
         best_sub_id = None
         highest_score = 0
@@ -674,6 +818,18 @@ class KnowledgePackageManager:
                 "matched_sub_category": s_key,
                 "score": 10,
                 "suggested": None
+            }
+
+        # 优先使用大模型 API 语义分类
+        llm_route = self._classify_with_llm(item)
+        if llm_route:
+            return {
+                "is_matched": True,
+                "matched_domain": llm_route["domain"],
+                "matched_sub_category": llm_route["sub_category"],
+                "score": 10,
+                "suggested": None,
+                "llm_route": llm_route,
             }
 
         search_blob = f"{item.title} {item.summary} {' '.join(item.tags)} {item.content_markdown[:1000]}".lower()
@@ -953,8 +1109,15 @@ class KnowledgePackageManager:
         meta["knowledge_matrix"] = updated_matrix
 
         sources_list = meta.get("sources", [])
-        # 避免同 URL 重复记录
-        sources_list = [s for s in sources_list if s.get("url") != item.source_url]
+        source_rel = f"sources/{source_filename}"
+        # 避免同 URL 或同文件路径重复记录
+        sources_list = [
+            s for s in sources_list
+            if not (
+                (item.source_url and s.get("url") == item.source_url)
+                or s.get("file") == source_rel
+            )
+        ]
         sources_list.insert(0, {
             "id": f"{item.source_type}_{date_prefix}_{slug_name}",
             "title": item.title,

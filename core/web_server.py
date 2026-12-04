@@ -244,15 +244,19 @@ def wechat_sync_batch(req: WeChatBatchRequest):
 def get_taxonomy():
     pkgs = pm.list_packages()
     stats = {}
+    doc_stats = {}
     for p in pkgs:
         d = p.get("domain", "inbox")
         sub = p.get("sub_category", "default")
         stats.setdefault(d, {}).setdefault(sub, 0)
         stats[d][sub] += 1
+        doc_stats.setdefault(d, {}).setdefault(sub, 0)
+        doc_stats[d][sub] += int(p.get("item_count", 0) or 0)
     total_sources = sum(p.get("item_count", 0) for p in pkgs)
     return {
         "domains": PRIMARY_DOMAINS,
         "stats": stats,
+        "doc_stats": doc_stats,
         "total_packages": len(pkgs),
         "total_sources": total_sources
     }
@@ -1545,13 +1549,16 @@ HTML_DASHBOARD = r"""
             <span class="flex items-center gap-2 font-medium">
               <i class="fa-solid fa-layer-group text-indigo-400"></i> 全部资产
             </span>
-            <span class="text-[10px] bg-gray-800 text-gray-400 px-1.5 py-0.5 rounded font-mono">${taxonomyData.total_packages}</span>
+            <span class="text-[10px] bg-gray-800 text-gray-300 px-1.5 py-0.5 rounded font-mono shrink-0">${taxonomyData.total_packages}包·${taxonomyData.total_sources || 0}篇</span>
           </div>
         `;
 
         for (const [domKey, domInfo] of Object.entries(taxonomyData.domains)) {
           const domStats = taxonomyData.stats[domKey] || {};
+          const domDocStats = (taxonomyData.doc_stats && taxonomyData.doc_stats[domKey]) || {};
           const domTotal = Object.values(domStats).reduce((a, b) => a + b, 0);
+          const domDocTotal = Object.values(domDocStats).reduce((a, b) => a + b, 0);
+          const domBadge = (domTotal > 0 || domDocTotal > 0) ? `${domTotal}包·${domDocTotal}篇` : '0';
           const isDomActive = currentDomain === domKey && currentSubCategory === 'all';
 
           html += `
@@ -1566,12 +1573,12 @@ HTML_DASHBOARD = r"""
                   <span>${domInfo.icon || '📁'}</span>
                   <span class="truncate">${domInfo.name}</span>
                 </span>
-                <div class="flex items-center gap-1.5">
+                <div class="flex items-center gap-1.5 shrink-0">
                   <button onclick="openRenameCategoryModal(event, '${domKey}', null, '${domInfo.name.replace(/'/g, "\\'")}', '${domInfo.icon || '📁'}')"
                     class="opacity-0 group-hover/dom:opacity-100 text-gray-500 hover:text-indigo-300 p-0.5 rounded transition" title="重命名此一级领域">
                     <i class="fa-solid fa-pen text-[9px]"></i>
                   </button>
-                  <span class="text-[10px] bg-gray-800/90 text-gray-400 px-1.5 py-0.2 rounded font-mono">${domTotal}</span>
+                  <span class="text-[10px] bg-gray-800/90 text-gray-300 px-1.5 py-0.2 rounded font-mono">${domBadge}</span>
                 </div>
               </div>
               <div class="pl-4 space-y-0.5 mt-0.5 border-l border-gray-800/80 ml-2">
@@ -1579,6 +1586,8 @@ HTML_DASHBOARD = r"""
 
           for (const [subKey, subInfo] of Object.entries(domInfo.sub_categories || {})) {
             const count = domStats[subKey] || 0;
+            const docCount = domDocStats[subKey] || 0;
+            const subBadge = (count > 0 || docCount > 0) ? `${count}包·${docCount}篇` : '0';
             const isSubActive = currentDomain === domKey && currentSubCategory === subKey;
             html += `
               <div id="drop-target-${domKey}-${subKey}"
@@ -1591,12 +1600,12 @@ HTML_DASHBOARD = r"""
                   <span class="text-[10px]">${subInfo.icon || '📌'}</span>
                   <span class="truncate">${subInfo.name}</span>
                 </span>
-                <div class="flex items-center gap-1">
+                <div class="flex items-center gap-1 shrink-0">
                   <button onclick="openRenameCategoryModal(event, '${domKey}', '${subKey}', '${subInfo.name.replace(/'/g, "\\'")}', '${subInfo.icon || '📌'}')"
                     class="opacity-0 group-hover/sub:opacity-100 text-gray-500 hover:text-indigo-300 p-0.5 rounded transition" title="重命名此子板块">
                     <i class="fa-solid fa-pen text-[9px]"></i>
                   </button>
-                  <span class="text-[10px] ${count > 0 ? 'text-indigo-400 font-bold' : 'text-gray-600'} font-mono">${count}</span>
+                  <span class="text-[10px] ${(count > 0 || docCount > 0) ? 'text-indigo-400 font-bold' : 'text-gray-600'} font-mono">${subBadge}</span>
                 </div>
               </div>
             `;

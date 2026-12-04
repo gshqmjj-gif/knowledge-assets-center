@@ -34,7 +34,7 @@ class AgentExporter:
             pkg_desc = pkg.get("description", "")
             tags = [t.lower() for t in pkg.get("tags", [])]
 
-            # 资产包层面匹配
+            # 资产包层面匹配（含结构化 knowledge_matrix 卡片）
             score = 0
             if q in pkg_name.lower():
                 score += 10
@@ -42,6 +42,20 @@ class AgentExporter:
                 score += 5
             if any(q in t for t in tags):
                 score += 7
+
+            for card in pkg.get("knowledge_matrix", []) or []:
+                card_parts = [
+                    str(card.get("entity_name", "")),
+                    str(card.get("core_function", "")),
+                    str(card.get("environment", "")),
+                    str(card.get("hardware_specs", "")),
+                    " ".join(str(x) for x in (card.get("key_insights") or [])),
+                    " ".join(str(x) for x in (card.get("competitive_advantages") or [])),
+                    " ".join(str(x) for x in (card.get("limitations_and_pitfalls") or [])),
+                ]
+                if q in " ".join(card_parts).lower():
+                    score += 6
+                    break
 
             if score > 0:
                 matched_packages.append({
@@ -95,8 +109,8 @@ class AgentExporter:
         return {
             "query": query,
             "packages": sorted(matched_packages, key=lambda x: x["score"], reverse=True),
-            "sources": matched_sources[:15],
-            "snippets": matched_snippets[:10]
+            "sources": matched_sources[:100],
+            "snippets": matched_snippets[:30]
         }
 
     def export_for_cursor(self, package_id: str, format_type: str = "mdc") -> str:

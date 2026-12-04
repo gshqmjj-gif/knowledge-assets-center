@@ -282,6 +282,11 @@ class WeChatArticleCrawler(BaseCrawler):
         if clean_text:
             summary = clean_text[:280] + ("..." if len(clean_text) > 280 else "")
 
+        # 空正文 / 图片消息降级拦截，防止污染知识库生成空壳记录
+        body_len = len(content_markdown.strip())
+        if (body_len < 30 and len(images) == 0) or (title == "微信公众号文章" and body_len < 80):
+            raise ValueError("微信文章正文抓取为空（可能为图片/图集消息或触发访问验证），已跳过入库")
+
         return IngestedItem(
             title=title,
             source_type="wechat_article",

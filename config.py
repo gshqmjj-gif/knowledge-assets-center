@@ -217,15 +217,20 @@ PRIMARY_DOMAINS = {
 }
 
 def resolve_domain(input_domain_or_alias: str) -> str:
-    """根据别名或模糊输入匹配标准一级领域 ID"""
+    """根据别名或模糊输入匹配标准一级领域 ID（优先精确匹配 key/名称，再精确匹配别名，最后模糊子串匹配）"""
     if not input_domain_or_alias:
         return "inbox"
     s = input_domain_or_alias.strip().lower()
     for dom_id, info in PRIMARY_DOMAINS.items():
         if s == dom_id.lower() or s == info["name"].lower():
             return dom_id
+    for dom_id, info in PRIMARY_DOMAINS.items():
         for alias in info.get("aliases", []):
-            if s == alias.lower() or alias.lower() in s:
+            if s == alias.lower():
+                return dom_id
+    for dom_id, info in PRIMARY_DOMAINS.items():
+        for alias in info.get("aliases", []):
+            if alias.lower() in s:
                 return dom_id
     return "inbox"
 
