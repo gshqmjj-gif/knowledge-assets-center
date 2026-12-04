@@ -134,6 +134,7 @@ class WeChatBatchRequest(BaseModel):
     text: Optional[str] = None
 
 class LLMConfigRequest(BaseModel):
+    provider: Optional[str] = None
     api_key: Optional[str] = None
     enabled: Optional[bool] = None
     base_url: Optional[str] = None
@@ -148,17 +149,19 @@ def get_llm_config_api():
 def save_llm_config_api(req: LLMConfigRequest):
     from core.llm_client import save_llm_config
     cfg = save_llm_config(
+        provider=req.provider,
         api_key=req.api_key,
         enabled=req.enabled,
         base_url=req.base_url,
         model=req.model,
     )
-    return {"success": True, "config": cfg, "message": "硅基流动 API 配置已保存至本地"}
+    return {"success": True, "config": cfg, "message": f"{cfg.get('short_name', '大模型')} API 配置已保存至本地"}
 
 @app.post("/api/llm/test")
 def test_llm_config_api(req: LLMConfigRequest):
     from core.llm_client import test_llm_connection
     return test_llm_connection(
+        provider=req.provider,
         api_key=req.api_key,
         base_url=req.base_url,
         model=req.model,
@@ -681,11 +684,11 @@ HTML_DASHBOARD = r"""
 
       <!-- Right Actions & Status Badges -->
       <div class="flex items-center space-x-3 shrink-0 text-xs">
-        <!-- SiliconFlow API Config Pill -->
-        <button onclick="openLlmConfigModal()" id="llmConfigNavBtn" class="flex items-center gap-1.5 px-3 py-1.5 rounded-xl text-xs font-medium border border-gray-700 bg-gray-900/90 text-gray-300 hover:bg-gray-800 transition shadow" title="配置硅基流动 API Key">
+        <!-- Multi-Provider LLM API Config Pill -->
+        <button onclick="openLlmConfigModal()" id="llmConfigNavBtn" class="flex items-center gap-1.5 px-3 py-1.5 rounded-xl text-xs font-medium border border-gray-700 bg-gray-900/90 text-gray-300 hover:bg-gray-800 transition shadow" title="配置大模型 API（预设10种服务商）">
           <span id="llmConfigStatusDot" class="w-2 h-2 rounded-full bg-gray-500"></span>
           <i class="fa-solid fa-gear text-indigo-400"></i>
-          <span>硅基流动 API</span>
+          <span id="llmConfigNavLabel">大模型 API</span>
         </button>
 
         <!-- WeChat Favorites Auto-Sync Status Pill -->
@@ -1405,34 +1408,41 @@ HTML_DASHBOARD = r"""
     </div>
   </div>
 
-  <!-- SiliconFlow API Config Modal (硅基流动 API 配置面板) -->
+  <!-- Multi-Provider LLM API Config Modal (大模型 API 配置中心) -->
   <div id="llmConfigModal" class="fixed inset-0 bg-black/85 backdrop-blur-md z-50 hidden flex items-center justify-center p-4">
     <div class="bg-gray-900 border border-gray-700 w-full max-w-lg rounded-2xl flex flex-col shadow-2xl overflow-hidden">
       <div class="flex justify-between items-center px-6 py-4 border-b border-gray-800 bg-gray-950/80">
         <div>
           <h3 class="text-sm font-bold text-white flex items-center gap-2">
-            <i class="fa-solid fa-microchip text-indigo-400"></i> 硅基流动 (SiliconFlow) API 配置
+            <i class="fa-solid fa-microchip text-indigo-400"></i> 大模型 API 配置中心
           </h3>
-          <p class="text-[11px] text-gray-400 mt-0.5">接口地址与默认模型已预填好，只需填入您的 API Key 即可</p>
+          <p class="text-[11px] text-gray-400 mt-0.5">已预设主流服务商地址与默认模型，切换后仅需填写您的 API Key 即可</p>
         </div>
         <button onclick="closeLlmConfigModal()" class="text-gray-400 hover:text-white p-1 rounded-lg">
           <i class="fa-solid fa-xmark"></i>
         </button>
       </div>
       <div class="p-6 space-y-4 text-xs text-gray-200">
-        <div class="bg-indigo-950/40 border border-indigo-800/60 px-3.5 py-2.5 rounded-xl flex items-center justify-between gap-2">
-          <span class="text-indigo-200 font-mono text-[11px] truncate" id="llmPrefillSummary">
-            接口: https://api.siliconflow.cn/v1 · 默认模型: Qwen/Qwen2.5-7B-Instruct
+        <div>
+          <div class="flex items-center justify-between mb-1.5">
+            <label class="font-semibold text-gray-200">选择模型服务商:</label>
+            <span id="llmModalKeyBadge" class="text-[10px] px-2 py-0.5 rounded-full bg-gray-800 text-gray-400 border border-gray-700 shrink-0">未配置 Key</span>
+          </div>
+          <select id="llmProviderSelect" onchange="handleLlmProviderChange()" class="w-full bg-gray-950 border border-gray-700 rounded-xl px-3.5 py-2.5 text-xs text-white focus:outline-none focus:border-indigo-500 font-medium"></select>
+        </div>
+
+        <div class="bg-indigo-950/40 border border-indigo-800/60 px-3.5 py-2 rounded-xl">
+          <span class="text-indigo-200 font-mono text-[11px] block truncate" id="llmPrefillSummary">
+            已预填接口: https://api.siliconflow.cn/v1 · 默认模型: Qwen/Qwen2.5-7B-Instruct
           </span>
-          <span id="llmModalKeyBadge" class="text-[10px] px-2 py-0.5 rounded-full bg-gray-800 text-gray-400 border border-gray-700 shrink-0">未配置 Key</span>
         </div>
 
         <div>
-          <label class="block text-xs font-semibold text-gray-200 mb-1.5">
-            硅基流动 API Key <span class="text-rose-400">*</span>:
+          <label id="llmApiKeyLabel" class="block text-xs font-semibold text-gray-200 mb-1.5">
+            API Key <span class="text-rose-400">*</span>:
           </label>
           <div class="flex gap-2">
-            <input type="password" id="llmApiKeyInput" placeholder="粘贴您的硅基流动 API Key（sk-...）"
+            <input type="password" id="llmApiKeyInput" placeholder="粘贴您的 API Key（sk-...）"
               class="flex-1 bg-gray-950 border border-gray-700 rounded-xl px-3.5 py-2.5 text-xs text-white focus:outline-none focus:border-indigo-500 font-mono">
             <button type="button" onclick="toggleLlmKeyVisibility()" id="btnToggleLlmKey" class="px-3 py-2 bg-gray-800 hover:bg-gray-700 text-gray-300 rounded-xl border border-gray-700 transition" title="显示/隐藏 Key">
               <i class="fa-regular fa-eye"></i>
@@ -1443,12 +1453,12 @@ HTML_DASHBOARD = r"""
 
         <label class="flex items-center gap-2 cursor-pointer select-none text-xs text-gray-300">
           <input type="checkbox" id="llmEnabledCheck" class="accent-indigo-500 w-4 h-4 cursor-pointer" checked>
-          <span>启用硅基流动大模型智能提炼（未配置或报错时自动无缝降级为本地规则提取）</span>
+          <span>启用大模型智能结构化提炼（未配置或异常时自动无缝降级为本地规则提取）</span>
         </label>
 
-        <details class="bg-gray-950/60 border border-gray-800 rounded-xl px-3.5 py-2.5">
+        <details id="llmAdvancedDetails" class="bg-gray-950/60 border border-gray-800 rounded-xl px-3.5 py-2.5">
           <summary class="cursor-pointer text-[11px] text-gray-400 hover:text-gray-200 font-medium select-none">
-            高级设置（已预填好，通常无需修改）
+            高级设置（已按所选服务商预填，通常无需修改）
           </summary>
           <div class="mt-3 space-y-3">
             <div>
@@ -1458,11 +1468,9 @@ HTML_DASHBOARD = r"""
             </div>
             <div>
               <label class="block text-[11px] text-gray-400 mb-1">模型名称:</label>
-              <select id="llmModelSelect" class="w-full bg-gray-900 border border-gray-700 rounded-lg px-3 py-1.5 text-xs text-gray-200 font-mono focus:outline-none focus:border-indigo-500">
-                <option value="Qwen/Qwen2.5-7B-Instruct">Qwen/Qwen2.5-7B-Instruct（默认·高性价比）</option>
-                <option value="deepseek-ai/DeepSeek-V3">deepseek-ai/DeepSeek-V3</option>
-                <option value="Qwen/Qwen2.5-72B-Instruct">Qwen/Qwen2.5-72B-Instruct</option>
-              </select>
+              <select id="llmModelSelect" onchange="handleLlmModelSelectChange()" class="w-full bg-gray-900 border border-gray-700 rounded-lg px-3 py-1.5 text-xs text-gray-200 font-mono focus:outline-none focus:border-indigo-500"></select>
+              <input type="text" id="llmCustomModelInput" placeholder="输入自定义模型名称 (如 gpt-4o)"
+                class="hidden mt-2 w-full bg-gray-900 border border-gray-700 rounded-lg px-3 py-1.5 text-xs text-gray-200 font-mono focus:outline-none focus:border-indigo-500">
             </div>
           </div>
         </details>
@@ -3446,13 +3454,149 @@ HTML_DASHBOARD = r"""
       });
     }
 
-    // --- 20. 硅基流动 API 配置面板 ---
+    // --- 20. 多大模型 API 配置中心 ---
+    let llmConfigState = null;
+
+    function handleLlmModelSelectChange() {
+      const modelSel = document.getElementById('llmModelSelect');
+      const customInp = document.getElementById('llmCustomModelInput');
+      if (!modelSel || !customInp) return;
+      if (modelSel.value === '__custom__') {
+        customInp.classList.remove('hidden');
+      } else {
+        customInp.classList.add('hidden');
+      }
+      updateLlmPrefillSummary();
+    }
+
+    function getSelectedLlmModel() {
+      const modelSel = document.getElementById('llmModelSelect');
+      const customInp = document.getElementById('llmCustomModelInput');
+      if (!modelSel) return '';
+      if (modelSel.value === '__custom__') {
+        return (customInp && customInp.value.trim()) || '';
+      }
+      return modelSel.value || '';
+    }
+
+    function updateLlmPrefillSummary() {
+      const prefill = document.getElementById('llmPrefillSummary');
+      const baseUrlInput = document.getElementById('llmBaseUrlInput');
+      const provSel = document.getElementById('llmProviderSelect');
+      if (!prefill || !provSel) return;
+      const baseUrl = (baseUrlInput && baseUrlInput.value.trim()) || '(需自定义 URL)';
+      const model = getSelectedLlmModel() || '(需输入模型名)';
+      prefill.innerText = `接口: ${baseUrl} · 模型: ${model}`;
+    }
+
+    function renderProviderFields(provKey, savedBaseUrl = null, savedModel = null) {
+      const presets = (llmConfigState && llmConfigState.presets) || {};
+      const preset = presets[provKey];
+      if (!preset) return;
+
+      const baseUrlInput = document.getElementById('llmBaseUrlInput');
+      const modelSel = document.getElementById('llmModelSelect');
+      const customInp = document.getElementById('llmCustomModelInput');
+      const keyInput = document.getElementById('llmApiKeyInput');
+      const keyLabel = document.getElementById('llmApiKeyLabel');
+      const hint = document.getElementById('llmMaskedHint');
+      const badge = document.getElementById('llmModalKeyBadge');
+      const advDetails = document.getElementById('llmAdvancedDetails');
+
+      if (baseUrlInput) {
+        baseUrlInput.value = savedBaseUrl !== null ? savedBaseUrl : (preset.base_url || '');
+      }
+
+      if (modelSel) {
+        const models = preset.models || [];
+        modelSel.innerHTML = '';
+        models.forEach((m, idx) => {
+          const opt = document.createElement('option');
+          opt.value = m;
+          opt.innerText = idx === 0 ? `${m}（默认推荐）` : m;
+          modelSel.appendChild(opt);
+        });
+        const customOpt = document.createElement('option');
+        customOpt.value = '__custom__';
+        customOpt.innerText = '自定义模型名称...';
+        modelSel.appendChild(customOpt);
+
+        const targetModel = savedModel || preset.default_model || '';
+        if (targetModel && models.includes(targetModel)) {
+          modelSel.value = targetModel;
+          if (customInp) customInp.classList.add('hidden');
+        } else if (targetModel) {
+          modelSel.value = '__custom__';
+          if (customInp) {
+            customInp.value = targetModel;
+            customInp.classList.remove('hidden');
+          }
+        } else if (models.length === 0) {
+          modelSel.value = '__custom__';
+          if (customInp) {
+            customInp.value = '';
+            customInp.classList.remove('hidden');
+          }
+        }
+      }
+
+      if (advDetails && provKey === 'custom') {
+        advDetails.open = true;
+      }
+
+      const masks = (llmConfigState && llmConfigState.provider_masks) || {};
+      const provMask = masks[provKey] || '';
+      const requiresKey = preset.requires_key !== false;
+
+      if (keyLabel) {
+        keyLabel.innerHTML = requiresKey
+          ? `${preset.short_name} API Key <span class="text-rose-400">*</span>:`
+          : `${preset.short_name} 校验密钥 <span class="text-gray-500 font-normal">(本地运行可留空)</span>:`;
+      }
+      if (keyInput) {
+        keyInput.value = '';
+        keyInput.placeholder = provMask
+          ? `已保存 (${provMask})，留空则保持原密钥不变`
+          : (preset.key_placeholder || '填写您的 API Key');
+      }
+      if (hint) {
+        if (provMask) {
+          hint.classList.remove('hidden');
+          hint.innerText = `已为 ${preset.short_name} 保存密钥: ${provMask}（如需更换请直接输入新 Key）`;
+        } else if (!requiresKey) {
+          hint.classList.remove('hidden');
+          hint.innerText = '本地 Ollama 免密钥即可直接使用，请确保本地已启动 ollama serve。';
+        } else {
+          hint.classList.add('hidden');
+        }
+      }
+      if (badge) {
+        if (provMask || !requiresKey) {
+          badge.className = 'text-[10px] px-2 py-0.5 rounded-full bg-emerald-950 text-emerald-400 border border-emerald-800 shrink-0';
+          badge.innerText = !requiresKey ? '本地免密钥' : '已配置 Key';
+        } else {
+          badge.className = 'text-[10px] px-2 py-0.5 rounded-full bg-gray-800 text-gray-400 border border-gray-700 shrink-0';
+          badge.innerText = '未配置 Key';
+        }
+      }
+      updateLlmPrefillSummary();
+    }
+
+    function handleLlmProviderChange() {
+      const provSel = document.getElementById('llmProviderSelect');
+      if (!provSel) return;
+      document.getElementById('llmTestFeedback').classList.add('hidden');
+      renderProviderFields(provSel.value);
+    }
+
     async function loadLlmConfigStatus() {
       try {
         const res = await fetch('/api/llm/config');
         const cfg = await res.json();
+        llmConfigState = cfg;
+
         const dot = document.getElementById('llmConfigStatusDot');
-        const badge = document.getElementById('llmModalKeyBadge');
+        const navLabel = document.getElementById('llmConfigNavLabel');
         const btn = document.getElementById('llmConfigNavBtn');
         const isReady = cfg.has_api_key && cfg.enabled;
 
@@ -3461,45 +3605,33 @@ HTML_DASHBOARD = r"""
             ? 'w-2 h-2 rounded-full bg-emerald-400'
             : 'w-2 h-2 rounded-full bg-gray-500';
         }
+        if (navLabel) {
+          navLabel.innerText = cfg.short_name ? `${cfg.short_name} API` : '大模型 API';
+        }
         if (btn) {
           btn.className = isReady
             ? 'flex items-center gap-1.5 px-3 py-1.5 rounded-xl text-xs font-medium border border-indigo-700/80 bg-indigo-950/60 text-indigo-200 hover:bg-indigo-900/70 transition shadow'
             : 'flex items-center gap-1.5 px-3 py-1.5 rounded-xl text-xs font-medium border border-gray-700 bg-gray-900/90 text-gray-300 hover:bg-gray-800 transition shadow';
         }
-        if (badge) {
-          if (cfg.has_api_key) {
-            badge.className = cfg.enabled
-              ? 'text-[10px] px-2 py-0.5 rounded-full bg-emerald-950 text-emerald-400 border border-emerald-800 shrink-0'
-              : 'text-[10px] px-2 py-0.5 rounded-full bg-amber-950 text-amber-300 border border-amber-800 shrink-0';
-            badge.innerText = cfg.enabled ? '已配置且启用' : '已配置(未启用)';
-          } else {
-            badge.className = 'text-[10px] px-2 py-0.5 rounded-full bg-gray-800 text-gray-400 border border-gray-700 shrink-0';
-            badge.innerText = '未配置 Key';
+
+        const provSel = document.getElementById('llmProviderSelect');
+        if (provSel && cfg.presets) {
+          const masks = cfg.provider_masks || {};
+          provSel.innerHTML = '';
+          for (const [k, p] of Object.entries(cfg.presets)) {
+            const opt = document.createElement('option');
+            opt.value = k;
+            const mark = masks[k] ? ' · ✅已配Key' : (p.requires_key === false ? ' · 免Key' : '');
+            opt.innerText = `${p.name}${mark}`;
+            provSel.appendChild(opt);
           }
+          provSel.value = cfg.provider || 'siliconflow';
         }
-        const prefill = document.getElementById('llmPrefillSummary');
-        if (prefill) {
-          prefill.innerText = `接口: ${cfg.base_url} · 默认模型: ${cfg.model}`;
-        }
-        const baseUrlInput = document.getElementById('llmBaseUrlInput');
-        if (baseUrlInput && cfg.base_url) baseUrlInput.value = cfg.base_url;
-        const modelSel = document.getElementById('llmModelSelect');
-        if (modelSel && cfg.model) modelSel.value = cfg.model;
+
         const enabledCheck = document.getElementById('llmEnabledCheck');
         if (enabledCheck) enabledCheck.checked = cfg.enabled !== false;
 
-        const hint = document.getElementById('llmMaskedHint');
-        const keyInput = document.getElementById('llmApiKeyInput');
-        if (hint && keyInput) {
-          if (cfg.has_api_key) {
-            hint.classList.remove('hidden');
-            hint.innerText = `当前已保存密钥: ${cfg.api_key_masked}（如需更换请直接输入新 Key）`;
-            keyInput.placeholder = `已配置 (${cfg.api_key_masked})，留空则保持原密钥不变`;
-          } else {
-            hint.classList.add('hidden');
-            keyInput.placeholder = '粘贴您的硅基流动 API Key（sk-...）';
-          }
-        }
+        renderProviderFields(cfg.provider || 'siliconflow', cfg.base_url, cfg.model);
       } catch (e) {
         console.error('Failed to load LLM config:', e);
       }
@@ -3526,10 +3658,11 @@ HTML_DASHBOARD = r"""
     }
 
     async function saveLlmConfig() {
+      const provider = document.getElementById('llmProviderSelect').value;
       const api_key = document.getElementById('llmApiKeyInput').value.trim();
       const enabled = document.getElementById('llmEnabledCheck').checked;
       const base_url = document.getElementById('llmBaseUrlInput').value.trim();
-      const model = document.getElementById('llmModelSelect').value;
+      const model = getSelectedLlmModel();
       const feedback = document.getElementById('llmTestFeedback');
       const btn = document.getElementById('btnSaveLlm');
 
@@ -3539,13 +3672,13 @@ HTML_DASHBOARD = r"""
         const res = await fetch('/api/llm/config', {
           method: 'POST',
           headers: {'Content-Type': 'application/json'},
-          body: JSON.stringify({ api_key: api_key || null, enabled, base_url, model })
+          body: JSON.stringify({ provider, api_key: api_key || null, enabled, base_url, model })
         });
         const data = await res.json();
         if (res.ok && data.success) {
           feedback.className = 'text-xs px-3 py-2 rounded-lg border border-emerald-700/70 bg-emerald-950/50 text-emerald-200';
           feedback.innerText = data.message || '配置已保存！';
-          showToast('硅基流动 API 配置已保存！');
+          showToast(data.message || 'API 配置已保存！');
           document.getElementById('llmApiKeyInput').value = '';
           await loadLlmConfigStatus();
         } else {
@@ -3562,21 +3695,22 @@ HTML_DASHBOARD = r"""
     }
 
     async function testLlmConfig() {
+      const provider = document.getElementById('llmProviderSelect').value;
       const api_key = document.getElementById('llmApiKeyInput').value.trim();
       const base_url = document.getElementById('llmBaseUrlInput').value.trim();
-      const model = document.getElementById('llmModelSelect').value;
+      const model = getSelectedLlmModel();
       const feedback = document.getElementById('llmTestFeedback');
       const btn = document.getElementById('btnTestLlm');
 
       btn.disabled = true;
       btn.innerText = '测试中...';
       feedback.className = 'text-xs px-3 py-2 rounded-lg border border-indigo-700/70 bg-indigo-950/40 text-indigo-200';
-      feedback.innerText = '正在请求硅基流动接口验证连通性...';
+      feedback.innerText = '正在请求大模型接口验证连通性...';
       try {
         const res = await fetch('/api/llm/test', {
           method: 'POST',
           headers: {'Content-Type': 'application/json'},
-          body: JSON.stringify({ api_key: api_key || null, base_url, model })
+          body: JSON.stringify({ provider, api_key: api_key || null, base_url, model })
         });
         const data = await res.json();
         if (data.success) {

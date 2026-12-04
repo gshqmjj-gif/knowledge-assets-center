@@ -30,3 +30,4 @@ local_llm_config.json
 # Personal knowledge assets (keep local only, never push to GitHub)
 packages/*
 !packages/.gitkeep
+wechat_favorites_inbox/
