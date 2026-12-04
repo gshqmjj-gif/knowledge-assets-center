@@ -50,18 +50,41 @@ class KnowledgeDistiller:
             if len(parts) >= 3:
                 text_clean = parts[2].strip()
 
-        entity_name = self._extract_entity_name(title, text_clean)
+        from core.llm_client import call_llm_json
+
+        llm_system = (
+            "你是专业的技术知识结构化提炼助手。请根据文章标题和正文，仅输出一个合法 JSON 对象（不要输出 markdown 代码块或额外解释），"
+            "包含以下字段："
+            '{"entity_name": "核心工具/技术/方案名称", '
+            '"core_function": "一句话精准概括核心功能与解决痛点", '
+            '"hardware_specs": "硬件配置要求(未提及填常规配置)", '
+            '"environment": "运行环境与依赖", '
+            '"local_deployable": "是否支持本地离线运行(纯本地离线 / 依赖API / 云端SaaS)", '
+            '"competitive_advantages": ["核心优势1", "核心优势2", "核心优势3"], '
+            '"limitations_and_pitfalls": ["局限或避坑点1", "局限或避坑点2"], '
+            '"key_insights": ["关键认知1", "关键认知2"]}'
+        )
+        llm_user = f"标题：{title}\n\n正文：\n{text_clean[:4000]}"
+        llm_data = call_llm_json(llm_system, llm_user) or {}
+
+        def _llm_list(key: str) -> List[str]:
+            val = llm_data.get(key)
+            if isinstance(val, list):
+                return [str(x).strip() for x in val if str(x).strip()]
+            return []
+
+        entity_name = str(llm_data.get("entity_name") or "").strip() or self._extract_entity_name(title, text_clean)
         archetype = self._determine_archetype(domain, title, text_clean)
-        core_function = self._extract_core_function(title, text_clean, entity_name)
-        hardware_specs = self._extract_hardware_specs(text_clean)
-        environment = self._extract_environment(text_clean)
-        local_deployable = self._extract_local_deployability(text_clean)
-        
-        # 提炼规范完整的优势与避坑点 (分维度语义提炼)
-        advantages = self._extract_advantages(text_clean, title)
-        pitfalls = self._extract_pitfalls(text_clean, title)
+        core_function = str(llm_data.get("core_function") or "").strip() or self._extract_core_function(title, text_clean, entity_name)
+        hardware_specs = str(llm_data.get("hardware_specs") or "").strip() or self._extract_hardware_specs(text_clean)
+        environment = str(llm_data.get("environment") or "").strip() or self._extract_environment(text_clean)
+        local_deployable = str(llm_data.get("local_deployable") or "").strip() or self._extract_local_deployability(text_clean)
+
+        # 提炼规范完整的优势与避坑点 (优先采用大模型提炼，缺失时降级至本地分维度语义规则)
+        advantages = _llm_list("competitive_advantages") or self._extract_advantages(text_clean, title)
+        pitfalls = _llm_list("limitations_and_pitfalls") or self._extract_pitfalls(text_clean, title)
         commands = self._extract_commands(text_clean)
-        insights = self._extract_key_insights(text_clean)
+        insights = _llm_list("key_insights") or self._extract_key_insights(text_clean)
 
         return StructuredKnowledgeCard(
             entity_name=entity_name,

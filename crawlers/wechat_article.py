@@ -33,7 +33,7 @@ class WeChatArticleCrawler(BaseCrawler):
             "Accept-Language": "zh-CN,zh;q=0.9,en;q=0.8"
         }
 
-        with httpx.Client(headers=headers, follow_redirects=True, timeout=15.0) as client:
+        with httpx.Client(headers=headers, follow_redirects=True, timeout=15.0, trust_env=False) as client:
             resp = client.get(url)
             resp.raise_for_status()
             html_text = resp.text
@@ -155,7 +155,7 @@ class WeChatArticleCrawler(BaseCrawler):
                                         "Referer": "https://mp.weixin.qq.com/",
                                         "Accept": "image/avif,image/webp,image/apng,image/*,*/*;q=0.8"
                                     }
-                                    with httpx.Client(headers=img_headers, timeout=12.0) as img_client:
+                                    with httpx.Client(headers=img_headers, timeout=12.0, trust_env=False) as img_client:
                                         r_img = img_client.get(src)
                                         if r_img.status_code == 200 and len(r_img.content) > 1000:
                                             with open(local_img_path, "wb") as f_img:
@@ -233,7 +233,7 @@ class WeChatArticleCrawler(BaseCrawler):
                         "Referer": "https://mp.weixin.qq.com/",
                         "Accept": "image/avif,image/webp,image/apng,image/*,*/*;q=0.8"
                     }
-                    with httpx.Client(headers=img_headers, timeout=15.0) as img_client:
+                    with httpx.Client(headers=img_headers, timeout=15.0, trust_env=False) as img_client:
                         for s_idx, s_url in enumerate(slide_urls):
                             img_counter += 1
                             safe_slug = re.sub(r'[^a-zA-Z0-9]', '_', title)[:20].strip('_')

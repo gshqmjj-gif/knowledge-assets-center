@@ -23,3 +23,10 @@ tmp/
 # System files
 .DS_Store
 Thumbs.db
+
+# Local LLM API secrets
+local_llm_config.json
+
+# Personal knowledge assets (keep local only, never push to GitHub)
+packages/*
+!packages/.gitkeep

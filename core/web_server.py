@@ -122,6 +122,7 @@ class WeChatToggleRequest(BaseModel):
     enable: Optional[bool] = None
     watch_clipboard: Optional[bool] = None
     watch_inbox: Optional[bool] = None
+    sound_feedback: Optional[bool] = None
 
 class WeChatFavoriteRequest(BaseModel):
     url: Optional[str] = None
@@ -132,24 +133,54 @@ class WeChatBatchRequest(BaseModel):
     urls: Optional[list] = None
     text: Optional[str] = None
 
+class LLMConfigRequest(BaseModel):
+    api_key: Optional[str] = None
+    enabled: Optional[bool] = None
+    base_url: Optional[str] = None
+    model: Optional[str] = None
+
+@app.get("/api/llm/config")
+def get_llm_config_api():
+    from core.llm_client import get_public_llm_config
+    return get_public_llm_config()
+
+@app.post("/api/llm/config")
+def save_llm_config_api(req: LLMConfigRequest):
+    from core.llm_client import save_llm_config
+    cfg = save_llm_config(
+        api_key=req.api_key,
+        enabled=req.enabled,
+        base_url=req.base_url,
+        model=req.model,
+    )
+    return {"success": True, "config": cfg, "message": "硅基流动 API 配置已保存至本地"}
+
+@app.post("/api/llm/test")
+def test_llm_config_api(req: LLMConfigRequest):
+    from core.llm_client import test_llm_connection
+    return test_llm_connection(
+        api_key=req.api_key,
+        base_url=req.base_url,
+        model=req.model,
+    )
+
 @app.get("/api/wechat/status")
 def wechat_sync_status():
     return wechat_sync.get_status()
 
 @app.post("/api/wechat/toggle")
 def wechat_sync_toggle(req: WeChatToggleRequest):
-    return wechat_sync.toggle(req.enable, req.watch_clipboard, req.watch_inbox)
+    return wechat_sync.toggle(req.enable, req.watch_clipboard, req.watch_inbox, req.sound_feedback)
 
 @app.post("/api/wechat/favorite")
 def wechat_sync_favorite(req: WeChatFavoriteRequest):
-    import re
     target_url = req.url
     if not target_url and req.text:
-        m = re.search(r'https?://mp\.weixin\.qq\.com/s(?:/[a-zA-Z0-9_\-]+|\?[^ \r\n\t\"\'<>]+)', req.text)
-        if m:
-            target_url = m.group(0)
+        extracted = wechat_sync.extract_urls(req.text, strict_domains=False)
+        if extracted:
+            target_url = extracted[0]
     if not target_url:
-        raise HTTPException(status_code=400, detail="未检测到有效的微信公众号文章链接")
+        raise HTTPException(status_code=400, detail="未检测到有效的知识文章链接")
     res = wechat_sync.ingest_url(target_url, channel=req.channel or "移动端/快捷指令推送")
     if not res.get("success"):
         raise HTTPException(status_code=500, detail=res.get("message", "采集入库失败"))
@@ -157,27 +188,54 @@ def wechat_sync_favorite(req: WeChatFavoriteRequest):
 
 @app.post("/api/wechat/scan")
 def wechat_sync_scan():
-    wechat_sync._check_clipboard()
-    wechat_sync._check_inbox_folders()
-    return wechat_sync.get_status()
+    added = 0
+    added += wechat_sync._check_clipboard()
+    added += wechat_sync._check_inbox_folders()
+    st = wechat_sync.get_status()
+    st["scanned_added"] = added
+    return st
 
 @app.post("/api/wechat/batch")
 def wechat_sync_batch(req: WeChatBatchRequest):
-    import re
-    target_urls = req.urls or []
+    target_urls = list(req.urls or [])
     if req.text:
-        found = re.findall(r'https?://mp\.weixin\.qq\.com/s(?:/[a-zA-Z0-9_\-]+|\?[^ \r\n\t\"\'<>]+)', req.text)
-        target_urls.extend(found)
+        target_urls.extend(wechat_sync.extract_urls(req.text, strict_domains=False))
 
-    unique_urls = list(dict.fromkeys(target_urls))
+    unique_urls = list(dict.fromkeys([u for u in target_urls if u]))
     if not unique_urls:
-        raise HTTPException(status_code=400, detail="未提取到有效的微信文章链接")
+        raise HTTPException(status_code=400, detail="未提取到有效的知识链接")
 
-    results = []
+    queued_count = 0
+    already_queued_count = 0
+    already_synced_count = 0
     for u in unique_urls:
-        r = wechat_sync.ingest_url(u, channel="批量导入微信收藏")
-        results.append(r)
-    return {"total": len(unique_urls), "results": results}
+        status = wechat_sync.enqueue_url_detailed(u, channel="批量队列导入", force=False)
+        if status == "queued":
+            queued_count += 1
+        elif status == "already_queued":
+            already_queued_count += 1
+        elif status == "already_synced":
+            already_synced_count += 1
+
+    parts = [f"共识别 {len(unique_urls)} 条链接"]
+    if queued_count > 0:
+        parts.append(f"新入队 {queued_count} 条")
+    if already_queued_count > 0:
+        parts.append(f"已在排队中 {already_queued_count} 条")
+    if already_synced_count > 0:
+        parts.append(f"已入库跳过 {already_synced_count} 条")
+    msg = "：".join([parts[0], "，".join(parts[1:])]) if len(parts) > 1 else parts[0]
+    if queued_count > 0:
+        msg += "（正在后台自动抓取与结构化...）"
+
+    return {
+        "success": True,
+        "queued": queued_count,
+        "already_queued": already_queued_count,
+        "already_synced": already_synced_count,
+        "total": len(unique_urls),
+        "message": msg,
+    }
 
 @app.get("/api/taxonomy")
 def get_taxonomy():
@@ -367,14 +425,23 @@ def get_package(package_id: str):
     kf_dir = pkg_dir / "keyframes"
     if kf_dir.exists():
         for f in sorted(kf_dir.iterdir()):
-            if f.is_file() and f.suffix.lower() in [".jpg", ".png", ".webp"]:
+            if f.is_file() and f.suffix.lower() in [".jpg", ".jpeg", ".png", ".webp", ".gif"]:
                 keyframes.append(f"/packages/{package_id}/keyframes/{f.name}")
+
+    # 获取所有离线正文配图/幻灯片资产链接
+    assets = []
+    assets_dir = pkg_dir / "assets"
+    if assets_dir.exists():
+        for f in sorted(assets_dir.iterdir()):
+            if f.is_file() and f.suffix.lower() in [".jpg", ".jpeg", ".png", ".webp", ".gif"]:
+                assets.append(f"/packages/{package_id}/assets/{f.name}")
 
     return {
         "metadata": pkg,
         "summary": summary_text,
         "agent_context": agent_text,
-        "keyframes": keyframes
+        "keyframes": keyframes,
+        "assets": assets,
     }
 
 @app.post("/api/ingest")
@@ -576,7 +643,7 @@ HTML_DASHBOARD = r"""
 </head>
 <body class="min-h-screen flex flex-col">
   <!-- Toast Notification Container -->
-  <div id="toast" class="fixed top-5 right-5 z-50 transform transition-all duration-300 translate-y-[-100px] opacity-0 pointer-events-none">
+  <div id="toast" class="fixed top-5 right-5 z-[100] transform transition-all duration-300 translate-y-[-100px] opacity-0 pointer-events-none">
     <div id="toastContent" class="glass-card px-4 py-3 rounded-xl shadow-2xl flex items-center gap-3 text-sm font-medium border border-indigo-500/50">
       <i id="toastIcon" class="fa-solid fa-circle-check text-emerald-400"></i>
       <span id="toastMsg" class="text-white">通知内容</span>
@@ -614,6 +681,13 @@ HTML_DASHBOARD = r"""
 
       <!-- Right Actions & Status Badges -->
       <div class="flex items-center space-x-3 shrink-0 text-xs">
+        <!-- SiliconFlow API Config Pill -->
+        <button onclick="openLlmConfigModal()" id="llmConfigNavBtn" class="flex items-center gap-1.5 px-3 py-1.5 rounded-xl text-xs font-medium border border-gray-700 bg-gray-900/90 text-gray-300 hover:bg-gray-800 transition shadow" title="配置硅基流动 API Key">
+          <span id="llmConfigStatusDot" class="w-2 h-2 rounded-full bg-gray-500"></span>
+          <i class="fa-solid fa-gear text-indigo-400"></i>
+          <span>硅基流动 API</span>
+        </button>
+
         <!-- WeChat Favorites Auto-Sync Status Pill -->
         <button onclick="openWechatSyncModal()" id="wechatSyncNavBtn" class="flex items-center gap-1.5 px-3 py-1.5 rounded-xl text-xs font-medium border border-emerald-800/80 bg-emerald-950/60 text-emerald-300 hover:bg-emerald-900/70 transition shadow" title="点击打开微信收藏夹自动连接中枢">
           <span id="wechatSyncStatusDot" class="w-2 h-2 rounded-full bg-emerald-400 animate-pulse"></span>
@@ -701,7 +775,7 @@ HTML_DASHBOARD = r"""
     <!-- Normal 3-Pane Hierarchy View -->
     <div id="normalHierarchyView" class="flex-1 grid grid-cols-12 gap-5 h-[calc(100vh-100px)]">
       <!-- Column 1: Knowledge Taxonomy Tree (一级领域与二级专题导航) -->
-      <aside class="col-span-12 md:col-span-3 lg:col-span-2 flex flex-col glass-pane rounded-2xl p-3 overflow-hidden">
+      <aside id="colTaxonomy" class="col-span-12 md:col-span-3 lg:col-span-2 flex flex-col glass-pane rounded-2xl p-3 overflow-hidden">
         <div class="flex justify-between items-center px-2 py-2 border-b border-gray-800/80 mb-2">
           <span class="text-xs font-bold uppercase tracking-wider text-gray-400 flex items-center gap-1.5">
             <i class="fa-solid fa-sitemap text-indigo-400"></i> 知识层级分类
@@ -716,7 +790,7 @@ HTML_DASHBOARD = r"""
       </aside>
 
       <!-- Column 2: Packages List (资产包精选卡片) -->
-      <section class="col-span-12 md:col-span-4 lg:col-span-3 flex flex-col glass-pane rounded-2xl p-3 overflow-hidden">
+      <section id="colPackages" class="col-span-12 md:col-span-4 lg:col-span-3 flex flex-col glass-pane rounded-2xl p-3 overflow-hidden">
         <div class="flex justify-between items-center px-2 py-2 border-b border-gray-800/80 mb-2">
           <div>
             <h3 id="currentFilterTitle" class="text-xs font-bold text-white flex items-center gap-1.5">
@@ -738,7 +812,7 @@ HTML_DASHBOARD = r"""
       </section>
 
       <!-- Column 3: Package Inspector & Agent Dispatch Hub (资产包深度检视与 Agent 派发) -->
-      <section class="col-span-12 md:col-span-5 lg:col-span-7 flex flex-col glass-pane rounded-2xl p-5 overflow-hidden">
+      <section id="colInspector" class="col-span-12 md:col-span-5 lg:col-span-7 flex flex-col glass-pane rounded-2xl p-5 overflow-hidden">
         <div id="inspectorContent" class="flex-1 overflow-y-auto pr-2">
           <div class="text-center py-32 text-gray-500">
             <div class="w-16 h-16 mx-auto mb-4 rounded-2xl bg-gray-900 border border-gray-800 flex items-center justify-center text-gray-600">
@@ -754,7 +828,7 @@ HTML_DASHBOARD = r"""
 
   <!-- Local Offline Reader Modal (100% 本地脱机阅读器) -->
   <div id="readerModal" class="fixed inset-0 bg-black/85 backdrop-blur-md z-50 hidden flex items-center justify-center p-4">
-    <div class="bg-gray-900 border border-gray-700 w-full max-w-4xl max-h-[90vh] rounded-2xl flex flex-col shadow-2xl">
+    <div class="bg-gray-900 border border-gray-700 w-full max-w-6xl max-h-[94vh] rounded-2xl flex flex-col shadow-2xl">
       <div class="flex justify-between items-center px-6 py-4 border-b border-gray-800 bg-gray-950/80 rounded-t-2xl">
         <div>
           <div class="flex items-center gap-2">
@@ -769,7 +843,7 @@ HTML_DASHBOARD = r"""
           <i class="fa-solid fa-xmark text-lg"></i>
         </button>
       </div>
-      <div id="modalBody" class="p-6 overflow-y-auto flex-1 text-xs text-gray-200 leading-relaxed font-sans space-y-4">
+      <div id="modalBody" class="p-6 md:p-8 overflow-y-auto flex-1 text-sm md:text-[15px] text-gray-200 leading-7 font-sans space-y-4">
       </div>
     </div>
   </div>
@@ -1186,21 +1260,27 @@ HTML_DASHBOARD = r"""
       <div class="p-6 overflow-y-auto space-y-6 flex-1 text-xs text-gray-200">
         <!-- 1. 三大直连通道控制卡片 -->
         <div class="grid grid-cols-1 md:grid-cols-3 gap-4">
-          <!-- 通道 1: 隔空剪贴板 -->
+          <!-- 通道 1: 0.3秒无阻塞连点队列 -->
           <div class="bg-gray-950/60 border border-gray-800 p-4 rounded-xl flex flex-col justify-between">
             <div>
               <div class="flex items-center justify-between mb-2">
                 <span class="font-bold text-white flex items-center gap-1.5">
-                  <i class="fa-solid fa-clipboard-check text-indigo-400"></i> 通用剪贴板隔空捕获
+                  <i class="fa-solid fa-clipboard-check text-indigo-400"></i> 零等待剪贴板连点队列
                 </span>
                 <input type="checkbox" id="checkSyncClipboard" onchange="toggleWechatSetting('clipboard', this.checked)" class="accent-indigo-500 cursor-pointer w-4 h-4" checked>
               </div>
               <p class="text-[11px] text-gray-400 leading-relaxed">
-                手机微信点「复制链接」或「收藏」，借助苹果生态通用剪贴板秒级同步至 Mac，后台自动抓取配图并提炼入库。
+                0.3秒无阻塞连点队列（支持公众号/B站/GitHub/知乎等，复制即响声入队，无需等待与粘贴）。
               </p>
             </div>
-            <div class="mt-3 text-[10px] text-indigo-400 font-mono flex items-center gap-1">
-              <i class="fa-solid fa-wifi"></i> 监听中：隔空无感捕获
+            <div class="mt-3 flex items-center justify-between text-[10px]">
+              <span class="text-indigo-400 font-mono flex items-center gap-1">
+                <i class="fa-solid fa-wave-square"></i> 0.3s 高频捕获
+              </span>
+              <label class="flex items-center gap-1 text-gray-300 cursor-pointer select-none">
+                <input type="checkbox" id="checkSyncSound" onchange="toggleWechatSetting('sound', this.checked)" class="accent-indigo-500 cursor-pointer w-3.5 h-3.5" checked>
+                <span>声音提示</span>
+              </label>
             </div>
           </div>
 
@@ -1257,20 +1337,46 @@ HTML_DASHBOARD = r"""
           </div>
         </div>
 
+        <!-- 实时异步队列进度横幅 -->
+        <div id="wechatQueueBanner" class="hidden bg-indigo-950/50 border border-indigo-700/70 p-3 rounded-xl flex items-center justify-between gap-3">
+          <div class="flex items-center gap-2.5 min-w-0">
+            <i class="fa-solid fa-spinner animate-spin text-indigo-400 shrink-0"></i>
+            <div class="min-w-0">
+              <div class="text-xs font-semibold text-indigo-200">后台队列正在自动抓取与结构化入库...</div>
+              <div id="wechatQueueCurrentText" class="text-[10px] text-indigo-300/80 font-mono truncate">准备中</div>
+            </div>
+          </div>
+          <span id="wechatQueueRemainBadge" class="text-[10px] px-2 py-0.5 rounded-full bg-indigo-900/90 text-indigo-200 border border-indigo-700 font-mono shrink-0">剩余 0</span>
+        </div>
+
         <!-- 3. 批量快速补录微信收藏 -->
         <div class="bg-gray-950/60 border border-gray-800/80 p-4 rounded-xl space-y-2">
           <div class="flex justify-between items-center">
             <span class="font-bold text-white flex items-center gap-1.5">
-              <i class="fa-solid fa-list-check text-indigo-400"></i> 批量快速录入微信收藏文章
+              <i class="fa-solid fa-list-check text-indigo-400"></i> 批量快速录入知识收藏链接
             </span>
-            <span class="text-[10px] text-gray-400">一行一条链接，或直接粘贴微信分享文本</span>
+            <span class="text-[10px] text-gray-400">支持公众号、B站、网页等多类型链接，提交后后台异步排队入库</span>
           </div>
-          <textarea id="wechatBatchText" rows="2" placeholder="在此粘贴一条或多条微信公众号文章链接 (https://mp.weixin.qq.com/s/...) ..." class="w-full bg-gray-900 border border-gray-700 rounded-xl px-3 py-2 text-xs text-white focus:outline-none focus:border-indigo-500 font-mono placeholder-gray-500"></textarea>
+          <textarea id="wechatBatchText" rows="2" placeholder="在此粘贴一条或多条链接（支持公众号 mp.weixin.qq.com、B站、GitHub、知乎等），提交后自动进入后台队列处理..." class="w-full bg-gray-900 border border-gray-700 rounded-xl px-3 py-2 text-xs text-white focus:outline-none focus:border-indigo-500 font-mono placeholder-gray-500"></textarea>
           <div class="flex justify-end">
             <button id="btnSubmitBatch" onclick="submitWechatBatch()" class="btn-gradient px-4 py-1.5 rounded-lg text-xs font-semibold text-white shadow transition flex items-center gap-1.5">
               <i class="fa-solid fa-arrow-down-to-bracket"></i> 立即批量结构化入库
             </button>
           </div>
+          <div id="wechatBatchFeedback" class="hidden text-xs px-3 py-2 rounded-lg border"></div>
+        </div>
+
+        <!-- 近期采集失败/异常横幅 -->
+        <div id="wechatErrorBanner" class="hidden bg-rose-950/50 border border-rose-800/70 p-3 rounded-xl space-y-2">
+          <div class="flex justify-between items-center">
+            <span class="text-xs font-bold text-rose-300 flex items-center gap-1.5">
+              <i class="fa-solid fa-triangle-exclamation"></i> 最近抓取异常链接 (<span id="wechatErrorCount">0</span>)
+            </span>
+            <button onclick="retryWechatErrors()" class="px-2.5 py-1 rounded bg-rose-800/80 hover:bg-rose-700 text-white text-[11px] font-medium transition flex items-center gap-1">
+              <i class="fa-solid fa-rotate-right"></i> 重试全部失败链接
+            </button>
+          </div>
+          <div id="wechatErrorList" class="space-y-1 max-h-32 overflow-y-auto text-[11px] font-mono"></div>
         </div>
 
         <!-- 4. 最近自动同步历史流水 -->
@@ -1298,6 +1404,82 @@ HTML_DASHBOARD = r"""
       </div>
     </div>
   </div>
+
+  <!-- SiliconFlow API Config Modal (硅基流动 API 配置面板) -->
+  <div id="llmConfigModal" class="fixed inset-0 bg-black/85 backdrop-blur-md z-50 hidden flex items-center justify-center p-4">
+    <div class="bg-gray-900 border border-gray-700 w-full max-w-lg rounded-2xl flex flex-col shadow-2xl overflow-hidden">
+      <div class="flex justify-between items-center px-6 py-4 border-b border-gray-800 bg-gray-950/80">
+        <div>
+          <h3 class="text-sm font-bold text-white flex items-center gap-2">
+            <i class="fa-solid fa-microchip text-indigo-400"></i> 硅基流动 (SiliconFlow) API 配置
+          </h3>
+          <p class="text-[11px] text-gray-400 mt-0.5">接口地址与默认模型已预填好，只需填入您的 API Key 即可</p>
+        </div>
+        <button onclick="closeLlmConfigModal()" class="text-gray-400 hover:text-white p-1 rounded-lg">
+          <i class="fa-solid fa-xmark"></i>
+        </button>
+      </div>
+      <div class="p-6 space-y-4 text-xs text-gray-200">
+        <div class="bg-indigo-950/40 border border-indigo-800/60 px-3.5 py-2.5 rounded-xl flex items-center justify-between gap-2">
+          <span class="text-indigo-200 font-mono text-[11px] truncate" id="llmPrefillSummary">
+            接口: https://api.siliconflow.cn/v1 · 默认模型: Qwen/Qwen2.5-7B-Instruct
+          </span>
+          <span id="llmModalKeyBadge" class="text-[10px] px-2 py-0.5 rounded-full bg-gray-800 text-gray-400 border border-gray-700 shrink-0">未配置 Key</span>
+        </div>
+
+        <div>
+          <label class="block text-xs font-semibold text-gray-200 mb-1.5">
+            硅基流动 API Key <span class="text-rose-400">*</span>:
+          </label>
+          <div class="flex gap-2">
+            <input type="password" id="llmApiKeyInput" placeholder="粘贴您的硅基流动 API Key（sk-...）"
+              class="flex-1 bg-gray-950 border border-gray-700 rounded-xl px-3.5 py-2.5 text-xs text-white focus:outline-none focus:border-indigo-500 font-mono">
+            <button type="button" onclick="toggleLlmKeyVisibility()" id="btnToggleLlmKey" class="px-3 py-2 bg-gray-800 hover:bg-gray-700 text-gray-300 rounded-xl border border-gray-700 transition" title="显示/隐藏 Key">
+              <i class="fa-regular fa-eye"></i>
+            </button>
+          </div>
+          <p id="llmMaskedHint" class="text-[10px] text-gray-500 mt-1 hidden"></p>
+        </div>
+
+        <label class="flex items-center gap-2 cursor-pointer select-none text-xs text-gray-300">
+          <input type="checkbox" id="llmEnabledCheck" class="accent-indigo-500 w-4 h-4 cursor-pointer" checked>
+          <span>启用硅基流动大模型智能提炼（未配置或报错时自动无缝降级为本地规则提取）</span>
+        </label>
+
+        <details class="bg-gray-950/60 border border-gray-800 rounded-xl px-3.5 py-2.5">
+          <summary class="cursor-pointer text-[11px] text-gray-400 hover:text-gray-200 font-medium select-none">
+            高级设置（已预填好，通常无需修改）
+          </summary>
+          <div class="mt-3 space-y-3">
+            <div>
+              <label class="block text-[11px] text-gray-400 mb-1">API Base URL:</label>
+              <input type="text" id="llmBaseUrlInput" value="https://api.siliconflow.cn/v1"
+                class="w-full bg-gray-900 border border-gray-700 rounded-lg px-3 py-1.5 text-xs text-gray-200 font-mono focus:outline-none focus:border-indigo-500">
+            </div>
+            <div>
+              <label class="block text-[11px] text-gray-400 mb-1">模型名称:</label>
+              <select id="llmModelSelect" class="w-full bg-gray-900 border border-gray-700 rounded-lg px-3 py-1.5 text-xs text-gray-200 font-mono focus:outline-none focus:border-indigo-500">
+                <option value="Qwen/Qwen2.5-7B-Instruct">Qwen/Qwen2.5-7B-Instruct（默认·高性价比）</option>
+                <option value="deepseek-ai/DeepSeek-V3">deepseek-ai/DeepSeek-V3</option>
+                <option value="Qwen/Qwen2.5-72B-Instruct">Qwen/Qwen2.5-72B-Instruct</option>
+              </select>
+            </div>
+          </div>
+        </details>
+
+        <div id="llmTestFeedback" class="hidden text-xs px-3 py-2 rounded-lg border"></div>
+      </div>
+      <div class="px-6 py-3 border-t border-gray-800 bg-gray-950/90 flex justify-between items-center gap-2">
+        <span class="text-[10px] text-gray-500">密钥仅存于本地 local_llm_config.json，已屏蔽 Git 同步</span>
+        <div class="flex items-center gap-2 shrink-0">
+          <button id="btnTestLlm" onclick="testLlmConfig()" class="px-3.5 py-1.5 rounded-lg text-xs bg-gray-800 hover:bg-gray-700 text-gray-200 border border-gray-700 transition">测试连通性</button>
+          <button id="btnSaveLlm" onclick="saveLlmConfig()" class="btn-gradient px-4 py-1.5 rounded-lg text-xs font-semibold text-white shadow transition">保存配置</button>
+        </div>
+      </div>
+    </div>
+  </div>
+
+  <script>
     let taxonomyData = null;
     let currentDomain = 'all';
     let currentSubCategory = 'all';
@@ -1520,221 +1702,381 @@ HTML_DASHBOARD = r"""
       }
     }
 
+    let currentPackageData = null;
+    let currentSourceIndex = 0;
+    let currentInspectorTab = 'article';
+    let isFocusReader = false;
+
+    function toggleFocusReader() {
+      isFocusReader = !isFocusReader;
+      const colTax = document.getElementById('colTaxonomy');
+      const colPkg = document.getElementById('colPackages');
+      const colInsp = document.getElementById('colInspector');
+      const btn = document.getElementById('btnFocusReader');
+      if (colTax) colTax.classList.toggle('hidden', isFocusReader);
+      if (colPkg) colPkg.classList.toggle('hidden', isFocusReader);
+      if (colInsp) {
+        colInsp.className = isFocusReader
+          ? 'col-span-12 flex flex-col glass-pane rounded-2xl p-5 overflow-hidden'
+          : 'col-span-12 md:col-span-5 lg:col-span-7 flex flex-col glass-pane rounded-2xl p-5 overflow-hidden';
+      }
+      if (btn) {
+        btn.innerHTML = isFocusReader
+          ? '<i class="fa-solid fa-compress text-indigo-400"></i> 退出宽屏'
+          : '<i class="fa-solid fa-expand text-indigo-400"></i> 宽屏阅读';
+      }
+    }
+
+    function switchInspectorTab(tab) {
+      currentInspectorTab = tab;
+      ['article', 'matrix', 'gallery'].forEach(t => {
+        const panel = document.getElementById(`tab-panel-${t}`);
+        const btn = document.getElementById(`tab-btn-${t}`);
+        if (panel) panel.classList.toggle('hidden', t !== tab);
+        if (btn) {
+          btn.className = t === tab
+            ? 'px-3.5 py-1.5 rounded-lg text-xs font-semibold bg-indigo-600 text-white shadow flex items-center gap-1.5 transition'
+            : 'px-3.5 py-1.5 rounded-lg text-xs font-medium text-gray-400 hover:text-white hover:bg-gray-800/80 flex items-center gap-1.5 transition';
+        }
+      });
+    }
+
+    function selectInlineSource(idx) {
+      if (!currentPackageData) return;
+      currentSourceIndex = idx;
+      const sources = currentPackageData.metadata.sources || [];
+      sources.forEach((_, i) => {
+        const pill = document.getElementById(`src-pill-${i}`);
+        if (pill) {
+          pill.className = i === idx
+            ? 'px-3 py-1 rounded-full text-[11px] font-semibold bg-emerald-700/80 text-white border border-emerald-500/70 transition truncate max-w-xs'
+            : 'px-3 py-1 rounded-full text-[11px] bg-gray-900 text-gray-400 hover:text-white border border-gray-800 transition truncate max-w-xs';
+        }
+      });
+      loadInlineSource(idx);
+    }
+
+    function openCurrentSourceReader() {
+      if (!currentPackageData) return;
+      const p = currentPackageData.metadata;
+      const s = (p.sources || [])[currentSourceIndex];
+      if (!s) return;
+      openLocalReader(p.id, s.file, encodeURIComponent(s.title || ''), s.url || '');
+    }
+
+    function playCurrentSourceVideo() {
+      if (!currentPackageData) return;
+      const s = (currentPackageData.metadata.sources || [])[currentSourceIndex];
+      if (!s || !s.url) return;
+      playVideo(s.url, encodeURIComponent(s.title || ''));
+    }
+
+    function renameCurrentSource() {
+      if (!currentPackageData) return;
+      const p = currentPackageData.metadata;
+      const s = (p.sources || [])[currentSourceIndex];
+      if (!s) return;
+      openRenameSourceModal(p.id, s.file, s.title || '');
+    }
+
+    function splitCurrentSource() {
+      if (!currentPackageData) return;
+      const p = currentPackageData.metadata;
+      const s = (p.sources || [])[currentSourceIndex];
+      if (!s) return;
+      openSplitSourceModal(p.id, s.file, s.title || '', p.domain, p.sub_category);
+    }
+
+    function moveCurrentSource() {
+      if (!currentPackageData) return;
+      const p = currentPackageData.metadata;
+      const s = (p.sources || [])[currentSourceIndex];
+      if (!s) return;
+      openMoveSourceModal(p.id, s.file, s.title || '');
+    }
+
+    function deleteCurrentSource() {
+      if (!currentPackageData) return;
+      const p = currentPackageData.metadata;
+      const s = (p.sources || [])[currentSourceIndex];
+      if (!s) return;
+      deleteSource(p.id, s.file);
+    }
+
+    async function loadInlineSource(idx) {
+      if (!currentPackageData) return;
+      const p = currentPackageData.metadata;
+      const pkgId = p.id;
+      const s = (p.sources || [])[idx];
+      const toolbar = document.getElementById('inlineSourceToolbar');
+      const bodyEl = document.getElementById('inlineArticleBody');
+      if (!s || !bodyEl) return;
+
+      const isVideo = isVideoSource(s);
+      if (toolbar) {
+        toolbar.innerHTML = `
+          <div class="flex flex-wrap items-center gap-2 text-[11px] text-gray-400">
+            <span class="px-2 py-0.5 rounded bg-indigo-950/70 text-indigo-300 border border-indigo-800/60 font-mono">[${s.type || 'doc'}]</span>
+            <span><i class="fa-solid fa-user-pen mr-1"></i>${s.author || '未知'}</span>
+            <span>·</span>
+            <span><i class="fa-regular fa-clock mr-1"></i>${s.ingested_at || '-'}</span>
+          </div>
+          <div class="flex flex-wrap items-center gap-1.5 shrink-0">
+            ${isVideo ? `<button onclick="playCurrentSourceVideo()" class="px-2.5 py-1 bg-rose-600 hover:bg-rose-500 text-white rounded-lg text-[11px] font-semibold flex items-center gap-1 shadow transition"><i class="fa-solid fa-circle-play"></i> 播放视频</button>` : ''}
+            <button onclick="openCurrentSourceReader()" class="px-2.5 py-1 bg-emerald-700/80 hover:bg-emerald-600 text-white rounded-lg text-[11px] font-medium flex items-center gap-1 transition" title="在全屏弹窗中阅读"><i class="fa-solid fa-up-right-and-down-left-from-center"></i> 弹窗阅读</button>
+            ${s.url ? `<a href="${s.url}" target="_blank" class="px-2 py-1 bg-gray-800 hover:bg-gray-700 text-gray-300 rounded-lg text-[11px] flex items-center gap-1">原网 <i class="fa-solid fa-arrow-up-right-from-square text-[9px]"></i></a>` : ''}
+            <button onclick="renameCurrentSource()" class="text-gray-400 hover:text-indigo-400 p-1.5 rounded-lg hover:bg-gray-800 transition" title="重命名此资料标题"><i class="fa-solid fa-pen-to-square"></i></button>
+            <button onclick="splitCurrentSource()" class="text-gray-400 hover:text-emerald-400 p-1.5 rounded-lg hover:bg-gray-800 transition" title="拆解为独立子项目"><i class="fa-solid fa-scissors"></i></button>
+            <button onclick="moveCurrentSource()" class="text-gray-400 hover:text-indigo-400 p-1.5 rounded-lg hover:bg-gray-800 transition" title="迁移至其他资产包"><i class="fa-solid fa-arrow-right-to-bracket"></i></button>
+            <button onclick="deleteCurrentSource()" class="text-gray-400 hover:text-rose-400 p-1.5 rounded-lg hover:bg-gray-800 transition" title="删除此资料文件"><i class="fa-regular fa-trash-can"></i></button>
+          </div>
+        `;
+      }
+
+      bodyEl.innerHTML = '<div class="text-center py-16 text-gray-400 text-xs"><i class="fa-solid fa-spinner animate-spin text-xl mb-2 block"></i> 正在加载本地脱机正文与配图...</div>';
+      try {
+        const res = await fetch(`/api/source_content/${pkgId}?file=${encodeURIComponent(s.file)}`);
+        const data = await res.json();
+        let content = data.content || '';
+        let fmHtml = '';
+        if (content.startsWith('---')) {
+          const parts = content.split('---', 3);
+          if (parts.length >= 3) {
+            content = parts[2];
+            const escFm = parts[1].trim().replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;');
+            fmHtml = `
+              <details class="mb-4 bg-black/40 border border-gray-800/80 rounded-xl px-3.5 py-2 text-xs">
+                <summary class="cursor-pointer text-indigo-300/90 hover:text-indigo-200 font-medium select-none">
+                  <i class="fa-solid fa-fingerprint mr-1"></i> 查看归档元数据 (作者 / 来源链接 / 时间)
+                </summary>
+                <pre class="mt-2 text-emerald-400/90 whitespace-pre-wrap font-mono text-[11px] overflow-x-auto">${escFm}</pre>
+              </details>
+            `;
+          }
+        }
+        content = content.replace(/\(assets\//g, `(/packages/${pkgId}/assets/`);
+        content = content.replace(/\(keyframes\//g, `(/packages/${pkgId}/keyframes/`);
+
+        let parsedHtml = marked.parse(content);
+        parsedHtml = parsedHtml.replace(
+          /<img /g,
+          '<img referrerpolicy="no-referrer" loading="lazy" onclick="viewImageLightbox(this.src)" class="rounded-xl max-h-[65vh] mx-auto my-4 cursor-zoom-in border border-gray-800/80 shadow-lg" '
+        );
+
+        bodyEl.innerHTML = fmHtml + (content.trim()
+          ? `<div class="prose-clean text-sm md:text-[15px] leading-7 text-gray-200 space-y-4">${parsedHtml}</div>`
+          : `<div class="p-8 text-center text-gray-400 bg-gray-950/60 rounded-xl border border-gray-800"><i class="fa-solid fa-file-circle-exclamation text-yellow-500 text-xl mb-2 block"></i>当前资料暂无正文文本，已保留归档元数据与原网链接。</div>`);
+      } catch (e) {
+        bodyEl.innerHTML = `<div class="text-rose-400 p-4 text-xs">加载脱机正文失败: ${e.message}</div>`;
+      }
+    }
+
     // 3. 选中并检视单个资产包
     async function selectPackage(pkgId) {
       activePackageId = pkgId;
       document.querySelectorAll('#packagesList > div').forEach(el => {
         el.classList.remove('active-pkg-card');
       });
-      loadPackages();
+      const activeCard = document.getElementById(`pkg-card-${pkgId}`);
+      if (activeCard) activeCard.classList.add('active-pkg-card');
 
       const container = document.getElementById('inspectorContent');
-      container.innerHTML = '<div class="text-center py-20 text-gray-400 text-xs"><i class="fa-solid fa-spinner animate-spin text-lg mb-2 block"></i> 正在加载资产包知识图谱与结构化特性矩阵...</div>';
+      container.innerHTML = '<div class="text-center py-20 text-gray-400 text-xs"><i class="fa-solid fa-spinner animate-spin text-lg mb-2 block"></i> 正在加载资产包内容...</div>';
 
       try {
         const res = await fetch(`/api/packages/${pkgId}`);
         const data = await res.json();
+        currentPackageData = data;
+        currentSourceIndex = 0;
+
         const p = data.metadata;
+        const sources = p.sources || [];
         const matrix = p.knowledge_matrix || [];
+        const allGallery = [...new Set([...(data.keyframes || []), ...(data.assets || [])])];
+        const defaultTab = sources.length > 0 ? 'article' : 'matrix';
 
         // 构建结构化对比矩阵
-        let matrixHtml = '';
+        let matrixHtml = '<div class="p-8 text-center text-gray-500 text-xs bg-gray-900/50 rounded-xl border border-gray-800">当前资产包暂无结构化对比矩阵卡片</div>';
         if (matrix.length > 0) {
           matrixHtml = `
-            <div class="mb-6">
-              <div class="flex justify-between items-center mb-3">
-                <h4 class="text-xs font-bold uppercase tracking-wider text-white flex items-center gap-2">
-                  <i class="fa-solid fa-microchip text-indigo-400"></i> 结构化特性与对比矩阵 (${matrix.length} 个核心方案/实体 · 智能去重增量融合)
-                </h4>
-              </div>
-              <div class="space-y-4">
-                ${matrix.map((m, idx) => `
-                  <div class="bg-gray-900/90 border border-gray-800/90 p-4 rounded-xl space-y-3">
-                    <div class="flex justify-between items-start border-b border-gray-800 pb-2.5">
-                      <div class="flex items-center gap-2">
-                        <span class="w-5 h-5 rounded-md bg-indigo-950 text-indigo-400 text-[10px] flex items-center justify-center font-bold border border-indigo-800/50">${idx + 1}</span>
-                        <h5 class="text-xs font-bold text-white">${m.entity_name}</h5>
-                        ${m.merged_sources_count > 1 ? `<span class="text-[9px] bg-purple-950 text-purple-300 px-1.5 py-0.5 rounded border border-purple-800 flex items-center gap-1"><i class="fa-solid fa-code-merge"></i> 融合 ${m.merged_sources_count} 篇资料</span>` : ''}
-                      </div>
-                      <span class="text-[10px] px-2 py-0.5 rounded font-medium ${m.local_deployable.includes('纯本地') ? 'bg-emerald-950 text-emerald-400 border border-emerald-800' : 'bg-amber-950 text-amber-400 border border-amber-800'}">
-                        ${m.local_deployable}
-                      </span>
+            <div class="space-y-4">
+              ${matrix.map((m, idx) => `
+                <div class="bg-gray-900/90 border border-gray-800/90 p-4 rounded-xl space-y-3">
+                  <div class="flex justify-between items-start border-b border-gray-800 pb-2.5">
+                    <div class="flex items-center gap-2">
+                      <span class="w-5 h-5 rounded-md bg-indigo-950 text-indigo-400 text-[10px] flex items-center justify-center font-bold border border-indigo-800/50">${idx + 1}</span>
+                      <h5 class="text-xs font-bold text-white">${m.entity_name}</h5>
+                      ${m.merged_sources_count > 1 ? `<span class="text-[9px] bg-purple-950 text-purple-300 px-1.5 py-0.5 rounded border border-purple-800 flex items-center gap-1"><i class="fa-solid fa-code-merge"></i> 融合 ${m.merged_sources_count} 篇资料</span>` : ''}
                     </div>
+                    <span class="text-[10px] px-2 py-0.5 rounded font-medium ${(m.local_deployable || '').includes('纯本地') ? 'bg-emerald-950 text-emerald-400 border border-emerald-800' : 'bg-amber-950 text-amber-400 border border-amber-800'}">
+                      ${m.local_deployable || '-'}
+                    </span>
+                  </div>
 
-                    <div class="grid grid-cols-1 md:grid-cols-2 gap-2 text-[11px]">
-                      <div class="bg-black/30 p-2 rounded-lg border border-gray-800/60">
-                        <span class="text-gray-400 block font-semibold mb-0.5"><i class="fa-solid fa-bullseye text-indigo-400 mr-1"></i> 核心功能与定位:</span>
-                        <span class="text-gray-200">${m.core_function || '-'}</span>
-                      </div>
-                      <div class="bg-black/30 p-2 rounded-lg border border-gray-800/60">
-                        <span class="text-gray-400 block font-semibold mb-0.5"><i class="fa-solid fa-memory text-yellow-400 mr-1"></i> 硬件配置要求:</span>
-                        <span class="text-gray-200">${m.hardware_specs || '-'}</span>
-                      </div>
-                      <div class="bg-black/30 p-2 rounded-lg border border-gray-800/60">
-                        <span class="text-gray-400 block font-semibold mb-0.5"><i class="fa-solid fa-cubes-stacked text-blue-400 mr-1"></i> 运行环境与依赖:</span>
-                        <span class="text-gray-200">${m.environment || '-'}</span>
-                      </div>
-                      <div class="bg-black/30 p-2 rounded-lg border border-gray-800/60">
-                        <span class="text-gray-400 block font-semibold mb-0.5"><i class="fa-solid fa-users text-emerald-400 mr-1"></i> 知识贡献来源:</span>
-                        <span class="text-gray-200">${(m.sources_contributed || []).join(', ') || '-'}</span>
-                      </div>
+                  <div class="grid grid-cols-1 md:grid-cols-2 gap-2 text-[11px]">
+                    <div class="bg-black/30 p-2.5 rounded-lg border border-gray-800/60">
+                      <span class="text-gray-400 block font-semibold mb-0.5"><i class="fa-solid fa-bullseye text-indigo-400 mr-1"></i> 核心功能与定位:</span>
+                      <span class="text-gray-200">${m.core_function || '-'}</span>
                     </div>
-
-                    <!-- Advantages & Pitfalls -->
-                    <div class="grid grid-cols-1 md:grid-cols-2 gap-2 text-[11px] pt-1">
-                      <div class="bg-emerald-950/20 border border-emerald-800/30 p-2.5 rounded-lg">
-                        <span class="text-emerald-400 font-semibold block mb-1"><i class="fa-solid fa-thumbs-up mr-1"></i> 同类核心优势:</span>
-                        <ul class="list-disc list-inside space-y-0.5 text-gray-300">
-                          ${(m.competitive_advantages || []).slice(0, 5).map(a => `<li>${a}</li>`).join('')}
-                        </ul>
-                      </div>
-                      <div class="bg-rose-950/20 border border-rose-800/30 p-2.5 rounded-lg">
-                        <span class="text-rose-400 font-semibold block mb-1"><i class="fa-solid fa-triangle-exclamation mr-1"></i> 劣势、边界与避坑要点:</span>
-                        <ul class="list-disc list-inside space-y-0.5 text-gray-300">
-                          ${(m.limitations_and_pitfalls || []).slice(0, 5).map(pt => `<li>${pt}</li>`).join('')}
-                        </ul>
-                      </div>
+                    <div class="bg-black/30 p-2.5 rounded-lg border border-gray-800/60">
+                      <span class="text-gray-400 block font-semibold mb-0.5"><i class="fa-solid fa-memory text-yellow-400 mr-1"></i> 硬件配置要求:</span>
+                      <span class="text-gray-200">${m.hardware_specs || '-'}</span>
+                    </div>
+                    <div class="bg-black/30 p-2.5 rounded-lg border border-gray-800/60">
+                      <span class="text-gray-400 block font-semibold mb-0.5"><i class="fa-solid fa-cubes-stacked text-blue-400 mr-1"></i> 运行环境与依赖:</span>
+                      <span class="text-gray-200">${m.environment || '-'}</span>
+                    </div>
+                    <div class="bg-black/30 p-2.5 rounded-lg border border-gray-800/60">
+                      <span class="text-gray-400 block font-semibold mb-0.5"><i class="fa-solid fa-users text-emerald-400 mr-1"></i> 知识贡献来源:</span>
+                      <span class="text-gray-200">${(m.sources_contributed || []).join(', ') || '-'}</span>
                     </div>
                   </div>
-                `).join('')}
-              </div>
+
+                  <div class="grid grid-cols-1 md:grid-cols-2 gap-2 text-[11px] pt-1">
+                    <div class="bg-emerald-950/20 border border-emerald-800/30 p-2.5 rounded-lg">
+                      <span class="text-emerald-400 font-semibold block mb-1"><i class="fa-solid fa-thumbs-up mr-1"></i> 同类核心优势:</span>
+                      <ul class="list-disc list-inside space-y-0.5 text-gray-300">
+                        ${(m.competitive_advantages || []).slice(0, 5).map(a => `<li>${a}</li>`).join('')}
+                      </ul>
+                    </div>
+                    <div class="bg-rose-950/20 border border-rose-800/30 p-2.5 rounded-lg">
+                      <span class="text-rose-400 font-semibold block mb-1"><i class="fa-solid fa-triangle-exclamation mr-1"></i> 劣势、边界与避坑要点:</span>
+                      <ul class="list-disc list-inside space-y-0.5 text-gray-300">
+                        ${(m.limitations_and_pitfalls || []).slice(0, 5).map(pt => `<li>${pt}</li>`).join('')}
+                      </ul>
+                    </div>
+                  </div>
+                </div>
+              `).join('')}
             </div>
           `;
         }
 
+        const escSummary = (data.summary || '')
+          .replace(/\(keyframes\//g, `(/packages/${pkgId}/keyframes/`)
+          .replace(/\(assets\//g, `(/packages/${pkgId}/assets/`);
+
         container.innerHTML = `
-          <!-- Breadcrumb & Actions Bar -->
-          <div class="border-b border-gray-800/80 pb-4 mb-5">
-            <div class="flex flex-col md:flex-row md:justify-between md:items-center gap-3">
-              <div>
+          <!-- Compact Header & Actions Bar -->
+          <div class="border-b border-gray-800/80 pb-3.5 mb-4">
+            <div class="flex flex-col xl:flex-row xl:justify-between xl:items-start gap-3">
+              <div class="min-w-0">
                 <div class="flex items-center gap-1.5 text-[11px] font-mono text-indigo-400 mb-1">
                   <span>${p.domain_icon || '📁'} ${p.domain_name}</span>
                   <span>></span>
                   <span>${p.sub_category_name || p.sub_category}</span>
-                  <span>></span>
-                  <span class="text-gray-400">#${p.id}</span>
                 </div>
-                <div class="flex items-center gap-2">
+                <div class="flex flex-wrap items-center gap-2">
                   <h2 class="text-lg font-bold text-white tracking-tight">${p.name}</h2>
                   <button onclick="openRenamePackageModal(event, '${p.id}', '${p.name.replace(/'/g, "\\'")}', '${(p.description || '').replace(/'/g, "\\'")}')" class="text-gray-400 hover:text-indigo-400 p-1 transition" title="重命名资产包与简介">
                     <i class="fa-solid fa-pen-to-square text-sm"></i>
                   </button>
-                  <button onclick="openMovePackageModal(event, '${p.id}', '${p.name.replace(/'/g, "\\'")}', '${p.domain}', '${p.sub_category}')" class="text-[11px] px-2.5 py-1 bg-gray-800 hover:bg-gray-700 text-gray-300 rounded-lg flex items-center gap-1.5 transition ml-1" title="调整所属板块 (可点击选择或直接拖拽)">
+                  <button onclick="openMovePackageModal(event, '${p.id}', '${p.name.replace(/'/g, "\\'")}', '${p.domain}', '${p.sub_category}')" class="text-[11px] px-2 py-0.5 bg-gray-800 hover:bg-gray-700 text-gray-300 rounded-lg flex items-center gap-1 transition" title="调整所属板块">
                     <i class="fa-solid fa-arrows-up-down-left-right text-indigo-400"></i> 移动板块
                   </button>
-                  <button onclick="openPromotePackageModal(event, '${p.id}', '${p.name.replace(/'/g, "\\'")}', '${p.domain}')" class="text-[11px] px-2.5 py-1 bg-amber-950/60 hover:bg-amber-900/80 text-amber-200 border border-amber-800/60 rounded-lg flex items-center gap-1.5 transition ml-1" title="将此项目提升为二级子板块">
-                    <i class="fa-solid fa-star text-amber-400"></i> 升为二级板块
+                  <button onclick="openPromotePackageModal(event, '${p.id}', '${p.name.replace(/'/g, "\\'")}', '${p.domain}')" class="text-[11px] px-2 py-0.5 bg-amber-950/60 hover:bg-amber-900/80 text-amber-200 border border-amber-800/60 rounded-lg flex items-center gap-1 transition" title="将此项目提升为二级子板块">
+                    <i class="fa-solid fa-star text-amber-400"></i> 升为二级
                   </button>
                 </div>
-                <p class="text-xs text-gray-400 mt-1 max-w-2xl">${p.description}</p>
+                <p class="text-xs text-gray-400 mt-1 line-clamp-2">${p.description || ''}</p>
               </div>
-              <div class="flex flex-wrap gap-2 shrink-0">
-                <button onclick="exportToAgent('${p.id}', 'cursor')" class="btn-agent hover:opacity-90 text-white px-3 py-1.5 rounded-lg text-xs font-medium flex items-center gap-1.5 shadow" title="复制为 Cursor Rule 上下文">
-                  <i class="fa-solid fa-code"></i> Cursor Rule (.mdc)
+              <div class="flex flex-wrap items-center gap-1.5 shrink-0">
+                <button id="btnFocusReader" onclick="toggleFocusReader()" class="px-2.5 py-1.5 rounded-lg text-xs font-semibold bg-gray-800 hover:bg-gray-700 text-gray-100 border border-indigo-500/40 flex items-center gap-1.5 shadow transition" title="隐藏左侧分类与卡片列表，全宽沉浸阅读">
+                  ${isFocusReader ? '<i class="fa-solid fa-compress text-indigo-400"></i> 退出宽屏' : '<i class="fa-solid fa-expand text-indigo-400"></i> 宽屏阅读'}
                 </button>
-                <button onclick="exportToAgent('${p.id}', 'codex')" class="bg-purple-600 hover:bg-purple-700 text-white px-3 py-1.5 rounded-lg text-xs font-medium flex items-center gap-1.5 shadow" title="复制为 Codex System Prompt">
+                <button onclick="exportToAgent('${p.id}', 'cursor')" class="btn-agent hover:opacity-90 text-white px-2.5 py-1.5 rounded-lg text-xs font-medium flex items-center gap-1 shadow" title="复制为 Cursor Rule 上下文">
+                  <i class="fa-solid fa-code"></i> Cursor
+                </button>
+                <button onclick="exportToAgent('${p.id}', 'codex')" class="bg-purple-600 hover:bg-purple-700 text-white px-2.5 py-1.5 rounded-lg text-xs font-medium flex items-center gap-1 shadow" title="复制为 Codex System Prompt">
                   <i class="fa-solid fa-robot"></i> Codex
                 </button>
-                <button onclick="exportToAgent('${p.id}', 'hermes')" class="bg-emerald-600 hover:bg-emerald-700 text-white px-3 py-1.5 rounded-lg text-xs font-medium flex items-center gap-1.5 shadow" title="派发给 Hermes Agent">
+                <button onclick="exportToAgent('${p.id}', 'hermes')" class="bg-emerald-600 hover:bg-emerald-700 text-white px-2.5 py-1.5 rounded-lg text-xs font-medium flex items-center gap-1 shadow" title="派发给 Hermes Agent">
                   <i class="fa-solid fa-brain"></i> Hermes
                 </button>
-                <button onclick="deletePackage(null, '${p.id}', '${p.name}')" class="bg-gray-800 hover:bg-rose-950 text-gray-400 hover:text-rose-400 px-2.5 py-1.5 rounded-lg text-xs font-medium border border-gray-700 transition" title="删除此资产包">
+                <button onclick="deletePackage(null, '${p.id}', '${p.name.replace(/'/g, "\\'")}')" class="bg-gray-800 hover:bg-rose-950 text-gray-400 hover:text-rose-400 px-2 py-1.5 rounded-lg text-xs font-medium border border-gray-700 transition" title="删除此资产包">
                   <i class="fa-regular fa-trash-can"></i>
                 </button>
               </div>
             </div>
+
+            <!-- 3 Clean Tabs -->
+            <div class="flex flex-wrap items-center gap-2 mt-4 pt-3 border-t border-gray-800/60">
+              <button id="tab-btn-article" onclick="switchInspectorTab('article')" class="px-3.5 py-1.5 rounded-lg text-xs font-medium text-gray-400 hover:text-white flex items-center gap-1.5 transition">
+                <i class="fa-solid fa-book-open"></i> 脱机正文阅读 ${sources.length > 0 ? `(${sources.length})` : ''}
+              </button>
+              <button id="tab-btn-matrix" onclick="switchInspectorTab('matrix')" class="px-3.5 py-1.5 rounded-lg text-xs font-medium text-gray-400 hover:text-white flex items-center gap-1.5 transition">
+                <i class="fa-solid fa-microchip"></i> 核心矩阵 ${matrix.length > 0 ? `(${matrix.length})` : ''}
+              </button>
+              <button id="tab-btn-gallery" onclick="switchInspectorTab('gallery')" class="px-3.5 py-1.5 rounded-lg text-xs font-medium text-gray-400 hover:text-white flex items-center gap-1.5 transition">
+                <i class="fa-solid fa-images"></i> 关键帧与图库 (${allGallery.length})
+              </button>
+            </div>
           </div>
 
-          <!-- Structured Matrix Section -->
-          ${matrixHtml}
-
-          <!-- Video Keyframes Section (if any) -->
-          ${data.keyframes.length > 0 ? `
-            <div class="mb-6">
-              <div class="flex justify-between items-center mb-2.5">
-                <h4 class="text-xs font-bold uppercase tracking-wider text-white flex items-center gap-2">
-                  <i class="fa-solid fa-photo-film text-blue-400"></i> 视频关键帧画廊 (${data.keyframes.length} 张高清画面 · 零原片空间浪费)
-                </h4>
-                <span class="text-[10px] text-gray-500 font-normal">点击任意关键帧可查看高清大图</span>
+          <!-- Tab 1: Offline Article Reading -->
+          <div id="tab-panel-article" class="space-y-4">
+            ${sources.length > 0 ? `
+              ${sources.length > 1 ? `
+                <div class="flex flex-wrap gap-2">
+                  ${sources.map((s, idx) => `
+                    <button id="src-pill-${idx}" onclick="selectInlineSource(${idx})" class="${idx === 0 ? 'px-3 py-1 rounded-full text-[11px] font-semibold bg-emerald-700/80 text-white border border-emerald-500/70' : 'px-3 py-1 rounded-full text-[11px] bg-gray-900 text-gray-400 hover:text-white border border-gray-800'} transition truncate max-w-xs" title="${(s.title || '').replace(/"/g, '&quot;')}">
+                      ${idx + 1}. ${s.title || '未命名资料'}
+                    </button>
+                  `).join('')}
+                </div>
+              ` : ''}
+              <div id="inlineSourceToolbar" class="bg-gray-900/70 border border-gray-800/80 px-3.5 py-2 rounded-xl flex flex-wrap justify-between items-center gap-2"></div>
+              <div id="inlineArticleBody" class="min-h-[300px] pb-6"></div>
+            ` : `
+              <div class="p-10 text-center text-gray-500 text-xs bg-gray-900/50 rounded-xl border border-gray-800">
+                <i class="fa-regular fa-folder-open text-2xl mb-2 block text-gray-600"></i>
+                当前资产包暂无脱机文献资料
               </div>
-              <div class="grid grid-cols-2 md:grid-cols-3 gap-2.5">
-                ${data.keyframes.map(k => `
-                  <div onclick="viewImageLightbox('${k}')" class="group relative rounded-lg overflow-hidden border border-gray-800 bg-black cursor-pointer">
-                    <img src="${k}" class="w-full h-28 object-cover group-hover:scale-105 transition duration-200" loading="lazy">
-                    <div class="absolute inset-0 bg-black/40 opacity-0 group-hover:opacity-100 transition flex items-center justify-center text-white text-xs gap-1.5">
-                      <i class="fa-solid fa-magnifying-glass-plus"></i> 查看高清大图
+            `}
+          </div>
+
+          <!-- Tab 2: Structured Matrix -->
+          <div id="tab-panel-matrix" class="hidden space-y-4 pb-6">
+            ${matrixHtml}
+            ${data.summary ? `
+              <details class="bg-gray-900/70 border border-gray-800 rounded-xl px-4 py-3 text-xs">
+                <summary class="cursor-pointer text-purple-300 hover:text-purple-200 font-semibold select-none">
+                  <i class="fa-solid fa-file-waveform mr-1"></i> 查看汇总大纲原文 (SUMMARY.md)
+                </summary>
+                <div class="mt-3 pt-3 border-t border-gray-800 prose-clean text-sm leading-7 text-gray-300">
+                  ${marked.parse(escSummary)}
+                </div>
+              </details>
+            ` : ''}
+          </div>
+
+          <!-- Tab 3: Spacious Gallery -->
+          <div id="tab-panel-gallery" class="hidden pb-6">
+            ${allGallery.length > 0 ? `
+              <div class="grid grid-cols-1 md:grid-cols-2 gap-4">
+                ${allGallery.map(src => `
+                  <div onclick="viewImageLightbox('${src}')" class="group relative rounded-xl overflow-hidden border border-gray-800 bg-black/70 cursor-zoom-in shadow-lg">
+                    <img src="${src}" class="w-full h-52 md:h-60 object-contain bg-black/60 group-hover:scale-[1.02] transition duration-200" loading="lazy">
+                    <div class="absolute inset-0 bg-black/30 opacity-0 group-hover:opacity-100 transition flex items-center justify-center text-white text-xs gap-1.5 pointer-events-none">
+                      <span class="px-3 py-1 rounded-full bg-black/80 border border-gray-700"><i class="fa-solid fa-magnifying-glass-plus mr-1"></i> 点击查看大图</span>
                     </div>
-                    <div class="absolute bottom-0 inset-x-0 bg-black/80 text-[10px] text-gray-300 px-2 py-0.5 truncate font-mono">${k.split('/').pop()}</div>
+                    <div class="bg-gray-950/90 border-t border-gray-800/80 text-[11px] text-gray-400 px-3 py-1.5 truncate font-mono">${src.split('/').pop()}</div>
                   </div>
                 `).join('')}
               </div>
-            </div>
-          ` : ''}
-
-          <!-- Sources List with 100% Offline Reader & Video Player -->
-          <div class="mb-6">
-            <h4 class="text-xs font-bold uppercase tracking-wider text-white mb-2.5 flex items-center gap-2">
-              <i class="fa-solid fa-book-bookmark text-emerald-400"></i> 知识来源与本地脱机存档 (${(p.sources || []).length} 篇脱机归档)
-            </h4>
-            <div class="space-y-2">
-              ${(p.sources || []).map(s => {
-                const isVideo = isVideoSource(s);
-                return `
-                <div class="bg-gray-900/80 border border-gray-800 p-3 rounded-xl flex flex-col md:flex-row md:justify-between md:items-center gap-2 text-xs">
-                  <div>
-                    <div class="flex items-center gap-2">
-                      <span class="text-indigo-400 font-mono text-[10px]">[${s.type}]</span>
-                      <span class="text-gray-200 font-bold text-xs">${s.title}</span>
-                      ${s.incremental_merged ? `<span class="text-[9px] bg-purple-950 text-purple-300 px-1.5 py-0.2 rounded border border-purple-800/80 font-mono"><i class="fa-solid fa-code-merge"></i> 增量融合至: ${s.associated_entity || '核心矩阵'}</span>` : ''}
-                    </div>
-                    <div class="text-gray-500 text-[10px] mt-1 flex flex-wrap gap-3">
-                      <span><i class="fa-solid fa-user-pen mr-1"></i> 作者: ${s.author || '未知'}</span>
-                      <span><i class="fa-regular fa-clock mr-1"></i> 录入: ${s.ingested_at}</span>
-                      <span class="text-emerald-500 font-mono"><i class="fa-solid fa-file-shield mr-1"></i> ${s.file}</span>
-                    </div>
-                  </div>
-                  <div class="flex items-center gap-2 shrink-0">
-                    ${isVideo ? `
-                      <button onclick="playVideo('${s.url}', '${encodeURIComponent(s.title)}')" class="px-2.5 py-1.5 bg-rose-600 hover:bg-rose-500 text-white rounded-lg text-xs font-semibold flex items-center gap-1.5 shadow transition">
-                        <i class="fa-solid fa-circle-play"></i> 播放视频
-                      </button>
-                    ` : ''}
-                    <button onclick="openLocalReader('${p.id}', '${s.file}', '${encodeURIComponent(s.title)}', '${s.url || ''}')" class="px-2.5 py-1.5 bg-emerald-700 hover:bg-emerald-600 text-white rounded-lg text-xs font-medium flex items-center gap-1.5 shadow transition">
-                      <i class="fa-solid fa-book-open"></i> 本地脱机阅读
-                    </button>
-                    ${s.url ? `
-                      <a href="${s.url}" target="_blank" class="px-2 py-1.5 bg-gray-800 hover:bg-gray-700 text-gray-400 rounded-lg text-xs flex items-center gap-1">
-                        原网 <i class="fa-solid fa-arrow-up-right-from-square text-[10px]"></i>
-                      </a>
-                    ` : ''}
-                    <button onclick="openRenameSourceModal('${p.id}', '${s.file}', '${(s.title || '').replace(/'/g, "\\'")}')" class="text-gray-500 hover:text-indigo-400 p-1.5 rounded-lg hover:bg-gray-800 transition" title="重命名此资料标题">
-                      <i class="fa-solid fa-pen-to-square"></i>
-                    </button>
-                    <button onclick="openSplitSourceModal('${p.id}', '${s.file}', '${(s.title || '').replace(/'/g, "\\'")}', '${p.domain}', '${p.sub_category}')" class="text-gray-500 hover:text-emerald-400 p-1.5 rounded-lg hover:bg-gray-800 transition" title="拆解为独立子项目/新资产包 (三级内容独立)">
-                      <i class="fa-solid fa-scissors"></i>
-                    </button>
-                    <button onclick="openMoveSourceModal('${p.id}', '${s.file}', '${(s.title || '').replace(/'/g, "\\'")}')" class="text-gray-500 hover:text-indigo-400 p-1.5 rounded-lg hover:bg-gray-800 transition" title="迁移至其他资产包">
-                      <i class="fa-solid fa-arrow-right-to-bracket"></i>
-                    </button>
-                    <button onclick="deleteSource('${p.id}', '${s.file}')" class="text-gray-500 hover:text-rose-400 p-1.5 rounded-lg hover:bg-gray-800 transition" title="删除此资料文件">
-                      <i class="fa-regular fa-trash-can"></i>
-                    </button>
-                  </div>
-                </div>
-              `}).join('')}
-            </div>
-          </div>
-
-          <!-- SUMMARY.md Preview -->
-          <div>
-            <h4 class="text-xs font-bold uppercase tracking-wider text-white mb-2 flex items-center gap-2">
-              <i class="fa-solid fa-file-waveform text-purple-400"></i> 资产包聚合体系大纲 (SUMMARY.md 渲染预览)
-            </h4>
-            <div class="bg-gray-900/90 border border-gray-800 p-4 rounded-xl text-xs text-gray-300 max-h-80 overflow-y-auto leading-relaxed prose-clean">
-              ${marked.parse((data.summary || '').replace(/\(keyframes\//g, `(/packages/${pkgId}/keyframes/`).replace(/\(assets\//g, `(/packages/${pkgId}/assets/`))}
-            </div>
+            ` : `
+              <div class="p-10 text-center text-gray-500 text-xs bg-gray-900/50 rounded-xl border border-gray-800">
+                <i class="fa-regular fa-images text-2xl mb-2 block text-gray-600"></i>
+                当前资产包暂无关键帧或配图资产
+              </div>
+            `}
           </div>
         `;
+
+        switchInspectorTab(defaultTab);
+        if (sources.length > 0) {
+          loadInlineSource(0);
+        }
       } catch (e) {
         console.error(e);
       }
@@ -2225,11 +2567,14 @@ HTML_DASHBOARD = r"""
           const parts = content.split('---', 3);
           if (parts.length >= 3) {
             content = parts[2];
+            const escFm = parts[1].trim().replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;');
             fmHtml = `
-              <div class="bg-black/50 p-3 rounded-xl border border-gray-800 mb-4 font-mono text-[11px]">
-                <span class="text-indigo-400 font-bold block mb-1"><i class="fa-solid fa-fingerprint mr-1"></i> 本地脱机归档元数据 (YAML Frontmatter):</span>
-                <pre class="text-emerald-400 whitespace-pre-wrap">${parts[1].trim()}</pre>
-              </div>
+              <details class="mb-4 bg-black/50 border border-gray-800 rounded-xl px-4 py-2.5 text-xs">
+                <summary class="cursor-pointer text-indigo-400 font-bold select-none">
+                  <i class="fa-solid fa-fingerprint mr-1"></i> 查看本地脱机归档元数据 (YAML Frontmatter)
+                </summary>
+                <pre class="mt-2 text-emerald-400 whitespace-pre-wrap font-mono text-[11px] overflow-x-auto">${escFm}</pre>
+              </details>
             `;
           }
         }
@@ -2239,10 +2584,13 @@ HTML_DASHBOARD = r"""
         content = content.replace(/\(keyframes\//g, `(/packages/${pkgId}/keyframes/`);
 
         let parsedHtml = marked.parse(content);
-        // 为所有图片增加防盗链与懒加载属性
-        parsedHtml = parsedHtml.replace(/<img /g, '<img referrerpolicy="no-referrer" loading="lazy" ');
+        // 为所有图片增加防盗链、懒加载与点击放大属性
+        parsedHtml = parsedHtml.replace(
+          /<img /g,
+          '<img referrerpolicy="no-referrer" loading="lazy" onclick="viewImageLightbox(this.src)" class="rounded-xl max-h-[70vh] mx-auto my-4 cursor-zoom-in border border-gray-800/80 shadow-lg" '
+        );
 
-        modalBody.innerHTML = topVideoHtml + fmHtml + (content.trim() ? `<div class="prose-clean">${parsedHtml}</div>` : `<div class="p-6 text-center text-gray-400 bg-gray-950/60 rounded-xl border border-gray-800"><i class="fa-solid fa-file-circle-exclamation text-yellow-500 text-xl mb-2 block"></i>当前资料暂无正文内容，已保留上方元数据与来源链接。</div>`);
+        modalBody.innerHTML = topVideoHtml + fmHtml + (content.trim() ? `<div class="prose-clean text-sm md:text-[15px] leading-7 space-y-4">${parsedHtml}</div>` : `<div class="p-6 text-center text-gray-400 bg-gray-950/60 rounded-xl border border-gray-800"><i class="fa-solid fa-file-circle-exclamation text-yellow-500 text-xl mb-2 block"></i>当前资料暂无正文内容，已保留上方元数据与来源链接。</div>`);
       } catch (e) {
         modalBody.innerHTML = `<div class="text-rose-400 p-4">加载本地脱机文件失败: ${e.message}</div>`;
       }
@@ -2827,6 +3175,15 @@ HTML_DASHBOARD = r"""
 
     // --- 19. 微信收藏夹自动连接与智能结构化中枢 ---
     let wechatSyncState = null;
+    let lastSyncedCount = null;
+    let wechatPollTimer = null;
+
+    function scheduleWechatPoll(isQueueActive) {
+      if (wechatPollTimer) clearTimeout(wechatPollTimer);
+      const modalOpen = !document.getElementById('wechatSyncModal').classList.contains('hidden');
+      const delay = (isQueueActive || modalOpen) ? 3000 : 10000;
+      wechatPollTimer = setTimeout(loadWechatSyncStatus, delay);
+    }
 
     async function openWechatSyncModal() {
       document.getElementById('wechatSyncModal').classList.remove('hidden');
@@ -2838,16 +3195,35 @@ HTML_DASHBOARD = r"""
     }
 
     async function loadWechatSyncStatus() {
+      let isQueueActive = false;
       try {
         const res = await fetch('/api/wechat/status');
         const data = await res.json();
         wechatSyncState = data;
 
+        const queueSize = data.queue_size || 0;
+        const hasCurrent = !!data.current_processing;
+        isQueueActive = queueSize > 0 || hasCurrent;
+        const remainTotal = queueSize + (hasCurrent ? 1 : 0);
+
+        // 若总同步数增长，自动刷新分类与资产包列表
+        const newTotal = data.total_synced || 0;
+        if (lastSyncedCount !== null && newTotal > lastSyncedCount) {
+          showToast('后台队列已自动结构化新知识，列表已刷新！');
+          loadTaxonomy();
+          loadPackages();
+        }
+        lastSyncedCount = newTotal;
+
         // 更新顶部导航胶囊
         const navBtn = document.getElementById('wechatSyncNavBtn');
         const dot = document.getElementById('wechatSyncStatusDot');
         const text = document.getElementById('wechatSyncStatusText');
-        if (data.is_running) {
+        if (isQueueActive) {
+          navBtn.className = 'flex items-center gap-1.5 px-3 py-1.5 rounded-xl text-xs font-medium border border-indigo-700/80 bg-indigo-950/70 text-indigo-200 hover:bg-indigo-900/70 transition shadow cursor-pointer';
+          dot.className = 'w-2 h-2 rounded-full bg-indigo-400 animate-ping';
+          text.innerText = `入库中 (剩余 ${remainTotal})`;
+        } else if (data.is_running) {
           navBtn.className = 'flex items-center gap-1.5 px-3 py-1.5 rounded-xl text-xs font-medium border border-emerald-800/80 bg-emerald-950/60 text-emerald-300 hover:bg-emerald-900/70 transition shadow cursor-pointer';
           dot.className = 'w-2 h-2 rounded-full bg-emerald-400 animate-pulse';
           text.innerText = '微信收藏同步中';
@@ -2857,12 +3233,24 @@ HTML_DASHBOARD = r"""
           text.innerText = '微信收藏已暂停';
         }
 
+        // 更新弹窗内实时队列横幅
+        const queueBanner = document.getElementById('wechatQueueBanner');
+        if (isQueueActive) {
+          queueBanner.classList.remove('hidden');
+          document.getElementById('wechatQueueCurrentText').innerText = data.current_processing
+            ? `正在结构化: ${data.current_processing}`
+            : `等待处理下一条 (${(data.pending_urls || [])[0] || ''})`;
+          document.getElementById('wechatQueueRemainBadge').innerText = `剩余 ${remainTotal}`;
+        } else {
+          queueBanner.classList.add('hidden');
+        }
+
         // 更新弹窗内状态
         const modalBadge = document.getElementById('modalWechatStatusBadge');
         const btnDaemon = document.getElementById('btnToggleDaemon');
         if (data.is_running) {
           modalBadge.className = 'text-[10px] px-2 py-0.5 rounded-full font-mono bg-emerald-950 text-emerald-400 border border-emerald-800';
-          modalBadge.innerText = '运行中';
+          modalBadge.innerText = isQueueActive ? `运行中 · 队列 ${remainTotal}` : '运行中';
           btnDaemon.className = 'px-3.5 py-1.5 rounded-lg text-xs font-semibold bg-rose-900/80 hover:bg-rose-800 text-rose-200 border border-rose-700/80 shadow transition flex items-center gap-1.5';
           btnDaemon.innerHTML = '<i class="fa-solid fa-pause"></i> <span>暂停自动同步</span>';
         } else {
@@ -2872,16 +3260,34 @@ HTML_DASHBOARD = r"""
           btnDaemon.innerHTML = '<i class="fa-solid fa-play"></i> <span>开启自动同步</span>';
         }
 
-        document.getElementById('checkSyncClipboard').checked = data.watch_clipboard;
-        document.getElementById('checkSyncInbox').checked = data.watch_inbox;
-        document.getElementById('statTotalSynced').innerText = data.total_synced || 0;
+        document.getElementById('checkSyncClipboard').checked = !!data.watch_clipboard;
+        document.getElementById('checkSyncInbox').checked = !!data.watch_inbox;
+        document.getElementById('checkSyncSound').checked = data.sound_feedback !== false;
+        document.getElementById('statTotalSynced').innerText = newTotal;
         document.getElementById('labelInboxPath').innerText = '📁 ' + (data.inbox_path || 'wechat_favorites_inbox');
+
+        // 渲染失败/异常横幅
+        const errorBanner = document.getElementById('wechatErrorBanner');
+        const errorList = data.recent_errors || [];
+        if (errorList.length > 0) {
+          errorBanner.classList.remove('hidden');
+          document.getElementById('wechatErrorCount').innerText = errorList.length;
+          const esc = s => String(s || '').replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;');
+          document.getElementById('wechatErrorList').innerHTML = errorList.map(err => `
+            <div class="bg-black/30 px-2.5 py-1.5 rounded border border-rose-900/60 flex flex-col gap-0.5">
+              <div class="text-rose-200 truncate">${esc(err.url)}</div>
+              <div class="text-rose-400/90 text-[10px] truncate">${esc(err.error)} · ${esc(err.failed_at)}</div>
+            </div>
+          `).join('');
+        } else {
+          errorBanner.classList.add('hidden');
+        }
 
         // 渲染历史列表
         const histContainer = document.getElementById('wechatHistoryContainer');
         const historyList = data.recent_history || [];
         if (historyList.length === 0) {
-          histContainer.innerHTML = '<div class="text-center py-8 text-gray-500 text-xs">暂无同步记录，复制微信文章链接或拖入投递箱即可秒级自动入库</div>';
+          histContainer.innerHTML = '<div class="text-center py-8 text-gray-500 text-xs">暂无同步记录，在微信或浏览器连续「复制链接」即可自动响声入队</div>';
         } else {
           histContainer.innerHTML = historyList.map(h => `
             <div class="p-3 flex flex-col md:flex-row md:justify-between md:items-center gap-2 hover:bg-gray-900/60 transition text-xs">
@@ -2907,6 +3313,8 @@ HTML_DASHBOARD = r"""
         }
       } catch (e) {
         console.error('Failed to load wechat sync status:', e);
+      } finally {
+        scheduleWechatPoll(isQueueActive);
       }
     }
 
@@ -2919,7 +3327,7 @@ HTML_DASHBOARD = r"""
           headers: {'Content-Type': 'application/json'},
           body: JSON.stringify({ enable: targetState })
         });
-        const data = await res.json();
+        await res.json();
         showToast(targetState ? '微信收藏自动同步服务已开启！' : '微信收藏自动同步已暂停');
         await loadWechatSyncStatus();
       } catch (e) {
@@ -2931,6 +3339,7 @@ HTML_DASHBOARD = r"""
       const payload = {};
       if (field === 'clipboard') payload.watch_clipboard = val;
       if (field === 'inbox') payload.watch_inbox = val;
+      if (field === 'sound') payload.sound_feedback = val;
       try {
         await fetch('/api/wechat/toggle', {
           method: 'POST',
@@ -2949,10 +3358,9 @@ HTML_DASHBOARD = r"""
         showToast('正在即刻扫描剪贴板与微信投递箱...');
         const res = await fetch('/api/wechat/scan', { method: 'POST' });
         const data = await res.json();
-        showToast(`扫描完成！当前已沉淀 ${data.total_synced} 篇微信知识资产`);
+        const added = data.scanned_added || 0;
+        showToast(added > 0 ? `扫描发现 ${added} 条新链接并已加入后台队列！` : `扫描完成！当前已沉淀 ${data.total_synced} 篇知识资产`);
         await loadWechatSyncStatus();
-        await loadTaxonomy();
-        await loadPackages();
       } catch (e) {
         showToast('扫描出错: ' + e.message, false);
       }
@@ -2960,14 +3368,17 @@ HTML_DASHBOARD = r"""
 
     async function submitWechatBatch() {
       const input = document.getElementById('wechatBatchText');
+      const feedbackEl = document.getElementById('wechatBatchFeedback');
       const text = input.value.trim();
       const btn = document.getElementById('btnSubmitBatch');
       if (!text) {
-        alert('请输入或粘贴微信文章链接');
+        feedbackEl.className = 'text-xs px-3 py-2 rounded-lg border border-amber-700/70 bg-amber-950/50 text-amber-200';
+        feedbackEl.innerText = '请先粘贴一条或多条文章链接后再点击入库。';
+        showToast('请输入或粘贴知识文章链接', false);
         return;
       }
       btn.disabled = true;
-      btn.innerHTML = '<i class="fa-solid fa-spinner animate-spin"></i> 正在批量抓取与结构化...';
+      btn.innerHTML = '<i class="fa-solid fa-spinner animate-spin"></i> 正在入队...';
 
       try {
         const res = await fetch('/api/wechat/batch', {
@@ -2977,19 +3388,52 @@ HTML_DASHBOARD = r"""
         });
         const data = await res.json();
         if (res.ok) {
-          showToast(`成功批量结构化入库 ${data.total} 篇微信知识！`);
+          const msg = data.message || `已将 ${data.queued ?? data.total} 条链接加入后台队列，正在自动抓取与结构化...`;
+          feedbackEl.className = 'text-xs px-3 py-2 rounded-lg border border-emerald-700/70 bg-emerald-950/50 text-emerald-200';
+          feedbackEl.innerText = msg;
+          showToast(msg);
           input.value = '';
           await loadWechatSyncStatus();
-          await loadTaxonomy();
-          await loadPackages();
         } else {
-          showToast('批量录入失败: ' + (data.detail || '未知错误'), false);
+          const errMsg = '批量录入失败: ' + (data.detail || '未知错误');
+          feedbackEl.className = 'text-xs px-3 py-2 rounded-lg border border-rose-700/70 bg-rose-950/50 text-rose-200';
+          feedbackEl.innerText = errMsg;
+          showToast(errMsg, false);
         }
       } catch (e) {
-        showToast('批量录入出错: ' + e.message, false);
+        const errMsg = '批量录入出错: ' + e.message;
+        feedbackEl.className = 'text-xs px-3 py-2 rounded-lg border border-rose-700/70 bg-rose-950/50 text-rose-200';
+        feedbackEl.innerText = errMsg;
+        showToast(errMsg, false);
       } finally {
         btn.disabled = false;
         btn.innerHTML = '<i class="fa-solid fa-arrow-down-to-bracket"></i> 立即批量结构化入库';
+      }
+    }
+
+    async function retryWechatErrors() {
+      const errs = (wechatSyncState && wechatSyncState.recent_errors) || [];
+      const urls = [...new Set(errs.map(e => e.url).filter(Boolean))];
+      if (urls.length === 0) return;
+      const feedbackEl = document.getElementById('wechatBatchFeedback');
+      try {
+        const res = await fetch('/api/wechat/batch', {
+          method: 'POST',
+          headers: {'Content-Type': 'application/json'},
+          body: JSON.stringify({ urls })
+        });
+        const data = await res.json();
+        if (res.ok) {
+          const msg = '已重新入队重试：' + (data.message || `${urls.length} 条`);
+          feedbackEl.className = 'text-xs px-3 py-2 rounded-lg border border-indigo-700/70 bg-indigo-950/50 text-indigo-200';
+          feedbackEl.innerText = msg;
+          showToast(msg);
+          await loadWechatSyncStatus();
+        } else {
+          showToast('重试失败: ' + (data.detail || '未知错误'), false);
+        }
+      } catch (e) {
+        showToast('重试出错: ' + e.message, false);
       }
     }
 
@@ -3000,6 +3444,157 @@ HTML_DASHBOARD = r"""
       }).catch(() => {
         alert(url);
       });
+    }
+
+    // --- 20. 硅基流动 API 配置面板 ---
+    async function loadLlmConfigStatus() {
+      try {
+        const res = await fetch('/api/llm/config');
+        const cfg = await res.json();
+        const dot = document.getElementById('llmConfigStatusDot');
+        const badge = document.getElementById('llmModalKeyBadge');
+        const btn = document.getElementById('llmConfigNavBtn');
+        const isReady = cfg.has_api_key && cfg.enabled;
+
+        if (dot) {
+          dot.className = isReady
+            ? 'w-2 h-2 rounded-full bg-emerald-400'
+            : 'w-2 h-2 rounded-full bg-gray-500';
+        }
+        if (btn) {
+          btn.className = isReady
+            ? 'flex items-center gap-1.5 px-3 py-1.5 rounded-xl text-xs font-medium border border-indigo-700/80 bg-indigo-950/60 text-indigo-200 hover:bg-indigo-900/70 transition shadow'
+            : 'flex items-center gap-1.5 px-3 py-1.5 rounded-xl text-xs font-medium border border-gray-700 bg-gray-900/90 text-gray-300 hover:bg-gray-800 transition shadow';
+        }
+        if (badge) {
+          if (cfg.has_api_key) {
+            badge.className = cfg.enabled
+              ? 'text-[10px] px-2 py-0.5 rounded-full bg-emerald-950 text-emerald-400 border border-emerald-800 shrink-0'
+              : 'text-[10px] px-2 py-0.5 rounded-full bg-amber-950 text-amber-300 border border-amber-800 shrink-0';
+            badge.innerText = cfg.enabled ? '已配置且启用' : '已配置(未启用)';
+          } else {
+            badge.className = 'text-[10px] px-2 py-0.5 rounded-full bg-gray-800 text-gray-400 border border-gray-700 shrink-0';
+            badge.innerText = '未配置 Key';
+          }
+        }
+        const prefill = document.getElementById('llmPrefillSummary');
+        if (prefill) {
+          prefill.innerText = `接口: ${cfg.base_url} · 默认模型: ${cfg.model}`;
+        }
+        const baseUrlInput = document.getElementById('llmBaseUrlInput');
+        if (baseUrlInput && cfg.base_url) baseUrlInput.value = cfg.base_url;
+        const modelSel = document.getElementById('llmModelSelect');
+        if (modelSel && cfg.model) modelSel.value = cfg.model;
+        const enabledCheck = document.getElementById('llmEnabledCheck');
+        if (enabledCheck) enabledCheck.checked = cfg.enabled !== false;
+
+        const hint = document.getElementById('llmMaskedHint');
+        const keyInput = document.getElementById('llmApiKeyInput');
+        if (hint && keyInput) {
+          if (cfg.has_api_key) {
+            hint.classList.remove('hidden');
+            hint.innerText = `当前已保存密钥: ${cfg.api_key_masked}（如需更换请直接输入新 Key）`;
+            keyInput.placeholder = `已配置 (${cfg.api_key_masked})，留空则保持原密钥不变`;
+          } else {
+            hint.classList.add('hidden');
+            keyInput.placeholder = '粘贴您的硅基流动 API Key（sk-...）';
+          }
+        }
+      } catch (e) {
+        console.error('Failed to load LLM config:', e);
+      }
+    }
+
+    async function openLlmConfigModal() {
+      document.getElementById('llmTestFeedback').classList.add('hidden');
+      document.getElementById('llmApiKeyInput').value = '';
+      document.getElementById('llmConfigModal').classList.remove('hidden');
+      await loadLlmConfigStatus();
+    }
+
+    function closeLlmConfigModal() {
+      document.getElementById('llmConfigModal').classList.add('hidden');
+    }
+
+    function toggleLlmKeyVisibility() {
+      const inp = document.getElementById('llmApiKeyInput');
+      const btn = document.getElementById('btnToggleLlmKey');
+      if (!inp) return;
+      const isPwd = inp.type === 'password';
+      inp.type = isPwd ? 'text' : 'password';
+      if (btn) btn.innerHTML = isPwd ? '<i class="fa-regular fa-eye-slash"></i>' : '<i class="fa-regular fa-eye"></i>';
+    }
+
+    async function saveLlmConfig() {
+      const api_key = document.getElementById('llmApiKeyInput').value.trim();
+      const enabled = document.getElementById('llmEnabledCheck').checked;
+      const base_url = document.getElementById('llmBaseUrlInput').value.trim();
+      const model = document.getElementById('llmModelSelect').value;
+      const feedback = document.getElementById('llmTestFeedback');
+      const btn = document.getElementById('btnSaveLlm');
+
+      btn.disabled = true;
+      btn.innerText = '保存中...';
+      try {
+        const res = await fetch('/api/llm/config', {
+          method: 'POST',
+          headers: {'Content-Type': 'application/json'},
+          body: JSON.stringify({ api_key: api_key || null, enabled, base_url, model })
+        });
+        const data = await res.json();
+        if (res.ok && data.success) {
+          feedback.className = 'text-xs px-3 py-2 rounded-lg border border-emerald-700/70 bg-emerald-950/50 text-emerald-200';
+          feedback.innerText = data.message || '配置已保存！';
+          showToast('硅基流动 API 配置已保存！');
+          document.getElementById('llmApiKeyInput').value = '';
+          await loadLlmConfigStatus();
+        } else {
+          feedback.className = 'text-xs px-3 py-2 rounded-lg border border-rose-700/70 bg-rose-950/50 text-rose-200';
+          feedback.innerText = data.detail || '保存失败';
+        }
+      } catch (e) {
+        feedback.className = 'text-xs px-3 py-2 rounded-lg border border-rose-700/70 bg-rose-950/50 text-rose-200';
+        feedback.innerText = '保存出错: ' + e.message;
+      } finally {
+        btn.disabled = false;
+        btn.innerText = '保存配置';
+      }
+    }
+
+    async function testLlmConfig() {
+      const api_key = document.getElementById('llmApiKeyInput').value.trim();
+      const base_url = document.getElementById('llmBaseUrlInput').value.trim();
+      const model = document.getElementById('llmModelSelect').value;
+      const feedback = document.getElementById('llmTestFeedback');
+      const btn = document.getElementById('btnTestLlm');
+
+      btn.disabled = true;
+      btn.innerText = '测试中...';
+      feedback.className = 'text-xs px-3 py-2 rounded-lg border border-indigo-700/70 bg-indigo-950/40 text-indigo-200';
+      feedback.innerText = '正在请求硅基流动接口验证连通性...';
+      try {
+        const res = await fetch('/api/llm/test', {
+          method: 'POST',
+          headers: {'Content-Type': 'application/json'},
+          body: JSON.stringify({ api_key: api_key || null, base_url, model })
+        });
+        const data = await res.json();
+        if (data.success) {
+          feedback.className = 'text-xs px-3 py-2 rounded-lg border border-emerald-700/70 bg-emerald-950/50 text-emerald-200';
+          feedback.innerText = data.message;
+          showToast(data.message);
+        } else {
+          feedback.className = 'text-xs px-3 py-2 rounded-lg border border-rose-700/70 bg-rose-950/50 text-rose-200';
+          feedback.innerText = data.message || '测试失败';
+          showToast(data.message || '测试失败', false);
+        }
+      } catch (e) {
+        feedback.className = 'text-xs px-3 py-2 rounded-lg border border-rose-700/70 bg-rose-950/50 text-rose-200';
+        feedback.innerText = '测试出错: ' + e.message;
+      } finally {
+        btn.disabled = false;
+        btn.innerText = '测试连通性';
+      }
     }
 
     // 快捷键支持
@@ -3021,6 +3616,7 @@ HTML_DASHBOARD = r"""
         closeSplitSourceModal();
         closePromotePackageModal();
         closeWechatSyncModal();
+        closeLlmConfigModal();
       }
     });
 
@@ -3028,7 +3624,7 @@ HTML_DASHBOARD = r"""
       await loadTaxonomy();
       await loadPackages();
       await loadWechatSyncStatus();
-      setInterval(loadWechatSyncStatus, 15000);
+      await loadLlmConfigStatus();
     };
   </script>
 </body>
