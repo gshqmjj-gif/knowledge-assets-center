@@ -2,6 +2,7 @@
 WeChat Channels (视频号) Crawler
 处理微信视频号分享链接、解析文本、提取关键帧与要点
 """
+import hashlib
 import logging
 import re
 import subprocess
@@ -99,7 +100,8 @@ class WeChatChannelsCrawler(BaseCrawler):
         video_temp_file = kwargs.get("video_file")
         if video_temp_file and Path(video_temp_file).exists():
             vpath = Path(video_temp_file)
-            keyframes = self._extract_keyframes(str(vpath), dest_keyframes_dir, prefix="wechat_sph")
+            sph_hash = hashlib.md5((url or title).encode("utf-8")).hexdigest()[:8]
+            keyframes = self._extract_keyframes(str(vpath), dest_keyframes_dir, prefix=f"wechat_sph_{sph_hash}")
             # 严格规范：立即删除原视频文件
             try:
                 vpath.unlink()

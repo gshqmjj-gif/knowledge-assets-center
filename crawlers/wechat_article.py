@@ -2,6 +2,7 @@
 WeChat Official Account Article Crawler
 微信公众号文章解析采集器
 """
+import hashlib
 import logging
 import re
 from datetime import datetime
@@ -13,6 +14,11 @@ from bs4 import BeautifulSoup
 
 from config import DEFAULT_USER_AGENT, TEMP_DIR
 from crawlers.base import BaseCrawler, IngestedItem
+
+try:
+    from core.package_manager import canonicalize_url
+except Exception:
+    canonicalize_url = lambda u: u
 
 logger = logging.getLogger("hermes.wechat_article")
 
@@ -97,6 +103,7 @@ class WeChatArticleCrawler(BaseCrawler):
         images = []
         dest_assets_dir = kwargs.get("assets_dir") or (TEMP_DIR / "assets")
         dest_assets_dir.mkdir(parents=True, exist_ok=True)
+        article_hash = hashlib.md5((canonicalize_url(url) or url or title).encode("utf-8")).hexdigest()[:10]
 
         img_counter = 0
 
@@ -141,15 +148,14 @@ class WeChatArticleCrawler(BaseCrawler):
                         if img_counter < 60:
                             try:
                                 img_counter += 1
-                                safe_slug = re.sub(r'[^a-zA-Z0-9]', '_', title)[:20].strip('_')
                                 ext = "png"
                                 if "wx_fmt=jpeg" in src or "wx_fmt=jpg" in src:
                                     ext = "jpg"
                                 elif "wx_fmt=gif" in src:
                                     ext = "gif"
-                                local_filename = f"wechat_{safe_slug}_{img_counter:02d}.{ext}"
+                                local_filename = f"wechat_{article_hash}_{img_counter:02d}.{ext}"
                                 local_img_path = dest_assets_dir / local_filename
-                                if not local_img_path.exists():
+                                if not (local_img_path.exists() and local_img_path.stat().st_size > 1000):
                                     img_headers = {
                                         "User-Agent": DEFAULT_USER_AGENT,
                                         "Referer": "https://mp.weixin.qq.com/",
@@ -236,15 +242,14 @@ class WeChatArticleCrawler(BaseCrawler):
                     with httpx.Client(headers=img_headers, timeout=15.0, trust_env=False) as img_client:
                         for s_idx, s_url in enumerate(slide_urls):
                             img_counter += 1
-                            safe_slug = re.sub(r'[^a-zA-Z0-9]', '_', title)[:20].strip('_')
                             ext = "png"
                             if "wx_fmt=jpeg" in s_url or "wx_fmt=jpg" in s_url:
                                 ext = "jpg"
-                            local_filename = f"wechat_{safe_slug}_{img_counter:02d}.{ext}"
+                            local_filename = f"wechat_{article_hash}_{img_counter:02d}.{ext}"
                             local_img_path = dest_assets_dir / local_filename
 
                             downloaded = False
-                            if not local_img_path.exists():
+                            if not (local_img_path.exists() and local_img_path.stat().st_size > 1000):
                                 try:
                                     r_img = img_client.get(s_url)
                                     if r_img.status_code == 200 and len(r_img.content) > 1000:

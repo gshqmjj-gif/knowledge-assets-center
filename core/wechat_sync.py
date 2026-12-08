@@ -28,6 +28,8 @@ from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
 from urllib.parse import urlparse
 
+from core.package_manager import canonicalize_url
+
 logger = logging.getLogger("hermes.wechat_sync")
 
 GENERAL_URL_PATTERN = re.compile(r'https?://[^\s<>"\'\]）}，。；]+')
@@ -308,11 +310,18 @@ class WeChatSyncManager:
         if not clean or self._is_ignored_asset_url(clean):
             return "invalid"
 
+        canon = canonicalize_url(clean)
         with self.lock:
-            if clean in self.queued_urls or clean == self.current_processing:
+            queued_canons = {canonicalize_url(u) for u in self.queued_urls}
+            current_canon = canonicalize_url(self.current_processing) if self.current_processing else ""
+            if canon and (canon in queued_canons or canon == current_canon):
                 return "already_queued"
-            if not force and clean in self.processed_urls:
-                return "already_synced"
+            if not force:
+                processed_canons = {canonicalize_url(u) for u in self.processed_urls}
+                if (clean in self.processed_urls) or (canon and canon in processed_canons):
+                    return "already_synced"
+                if self.pm.find_existing_source_by_url(clean):
+                    return "already_synced"
             self.queued_urls.add(clean)
             self.pending_urls.append(clean)
             self.recent_errors = [e for e in self.recent_errors if e.get("url") != clean]
@@ -410,11 +419,26 @@ class WeChatSyncManager:
             logger.error(f"Failed to process inbox file {file_path}: {e}")
             return 0
 
-    def ingest_url(self, url: str, channel: str = "微信自动同步", preferred_package: Optional[str] = None) -> Dict[str, Any]:
+    def ingest_url(self, url: str, channel: str = "微信自动同步", preferred_package: Optional[str] = None, force: bool = False) -> Dict[str, Any]:
         """核心处理方法：单条知识链接全自动结构化入库与 Git 归档"""
         clean_url = self._normalize_url(url)
         if not clean_url:
             return {"success": False, "message": "非有效的知识链接 (需为非本地的 http/https 地址)"}
+
+        if not force:
+            existing = self.pm.find_existing_source_by_url(clean_url)
+            if existing:
+                return {
+                    "success": True,
+                    "skipped": True,
+                    "already_exists": True,
+                    "title": existing.get("title") or "",
+                    "package_id": existing.get("package_id"),
+                    "package_name": existing.get("package_name"),
+                    "domain_name": existing.get("domain_name"),
+                    "sub_category_name": existing.get("sub_category_name"),
+                    "message": f"该文章已在知识库中（{existing.get('package_name')}），已自动跳过",
+                }
 
         logger.info(f"Ingesting URL: {clean_url} via {channel}")
 

@@ -8,6 +8,7 @@ import shutil
 from datetime import datetime
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
+from urllib.parse import parse_qsl, urlencode, urlparse
 
 import yaml
 
@@ -18,6 +19,61 @@ from core.llm_client import call_llm_json
 from crawlers.base import IngestedItem
 
 logger = logging.getLogger("hermes.package_manager")
+
+_GENERAL_TRACKING_PARAMS = {
+    "from", "ref", "spm", "fbclid", "gclid", "vd_source",
+    "share_source", "share_medium", "share_plat", "share_session_id",
+    "share_tag", "bbid", "ts", "isappinstalled", "scene", "clicktime",
+    "enterid", "pass_ticket", "wx_header",
+}
+
+
+def canonicalize_url(url: str) -> str:
+    """
+    将 URL 规范化用于全库去重比对：
+    - 微信公众号长链接仅保留核心文章标识参数 (__biz, mid, idx 或 sn)，剥离分享追踪尾巴
+    - 微信公众号短链接 (/s/xxx) 去除查询参数
+    - 通用链接统一协议/域名小写，过滤常见分享追踪参数并排序查询串
+    """
+    if not url:
+        return ""
+    raw = str(url).strip()
+    if not raw.startswith(("http://", "https://")):
+        return ""
+    raw = re.sub(r'#.*$', '', raw).rstrip(").,，。；;】]}'\"`")
+    try:
+        parsed = urlparse(raw)
+        scheme = (parsed.scheme or "https").lower()
+        host = (parsed.hostname or "").lower()
+        if not host:
+            return ""
+        port_part = f":{parsed.port}" if parsed.port and parsed.port not in (80, 443) else ""
+        netloc = f"{host}{port_part}"
+        path = parsed.path or "/"
+        if path != "/" and path.endswith("/"):
+            path = path.rstrip("/")
+
+        q_pairs = parse_qsl(parsed.query, keep_blank_values=False)
+
+        if "mp.weixin.qq.com" in host:
+            q_dict = {k: v for k, v in q_pairs}
+            if "__biz" in q_dict and ("mid" in q_dict or "sn" in q_dict):
+                core_keys = ["__biz", "mid", "idx"] if "mid" in q_dict else ["__biz", "sn", "idx"]
+                kept = [(k, q_dict[k]) for k in core_keys if k in q_dict]
+                return f"https://mp.weixin.qq.com{path}?{urlencode(kept)}"
+            if path.startswith("/s/"):
+                return f"https://mp.weixin.qq.com{path}"
+
+        filtered = [
+            (k, v) for k, v in q_pairs
+            if not k.lower().startswith("utm_") and k.lower() not in _GENERAL_TRACKING_PARAMS
+        ]
+        filtered.sort(key=lambda kv: (kv[0], kv[1]))
+        query_str = f"?{urlencode(filtered)}" if filtered else ""
+        return f"{scheme}://{netloc}{path}{query_str}"
+    except Exception:
+        return raw
+
 
 class KnowledgePackageManager:
     def __init__(self, packages_dir: Optional[Path] = None):
@@ -38,6 +94,26 @@ class KnowledgePackageManager:
                 except Exception as e:
                     logger.warning(f"Error loading {pkg_dir}/package.yaml: {e}")
         return packages
+
+    def find_existing_source_by_url(self, url: str) -> Optional[Dict[str, Any]]:
+        """在全部知识资产包中检索是否已收录同一规范化 URL"""
+        canon = canonicalize_url(url)
+        if not canon:
+            return None
+        for pkg in self.list_packages():
+            for s in pkg.get("sources", []):
+                s_url = s.get("url") or ""
+                if s_url and canonicalize_url(s_url) == canon:
+                    return {
+                        "package_id": pkg.get("id"),
+                        "package_name": pkg.get("name"),
+                        "domain_name": pkg.get("domain_name", "通用"),
+                        "sub_category_name": pkg.get("sub_category_name", "专题"),
+                        "title": s.get("title") or pkg.get("name"),
+                        "file": s.get("file"),
+                        "url": s_url,
+                    }
+        return None
 
     def get_package(self, package_id: str) -> Optional[Dict[str, Any]]:
         """获取指定资产包的详情"""
@@ -345,9 +421,9 @@ class KnowledgePackageManager:
                 shutil.copy2(str(ast_src), str(ast_dest))
                 copied_assets.add(ast_src.name)
             elif (from_dir / "assets").exists():
-                # 兼容前缀形式的 asset 记录（如 assets/wechat_xxx）
+                # 兼容前缀形式的 asset 记录（要求前缀足够长，防止短前缀误扫其他文章图片）
                 prefix = Path(ast).name
-                if prefix:
+                if prefix and len(prefix) >= 14:
                     for cand in (from_dir / "assets").iterdir():
                         if cand.is_file() and cand.name.startswith(prefix) and cand.name not in copied_assets:
                             ast_dest = to_dir / "assets" / cand.name
@@ -579,11 +655,15 @@ class KnowledgePackageManager:
             "请根据文章内容，将其精准归类到给定知识分类体系（domain 与对应 sub_category），"
             "并判断它应当合并进已有资产包，还是新建一个专属主题资产包。\n"
             "严格要求：\n"
-            "1. domain 必须是提供的合法一级领域 key（禁止输出 inbox）。\n"
-            "2. sub_category 必须是所选 domain 下的合法二级子方向 key，严禁跨领域混用。\n"
-            "3. 若现有资产包中有高度同主题/同项目的包（且 domain 一致），填入其 id 到 target_package_id；否则 target_package_id 留空。\n"
-            "4. 若需新建包，给出精炼直观的中文主题包名称 package_name（6-22字）与一句话简介 package_description。\n"
-            "5. 仅输出合法 JSON 对象，不要附加 markdown 解释。"
+            "1. domain 必须是提供的合法一级领域 key；若文章明显属于生活/健身/饮食/旅行等不在正式分类中的泛内容，请返回 domain=\"inbox\"、sub_category=\"quick_capture\"，严禁硬塞进办公自动化或逆向工程。\n"
+            "2. 领域消歧：\n"
+            "   - 原生 3D 生成（Hyper3D/Rodin）、空间世界模型（World Labs）、Blender 管线、高斯泼溅 -> 归入 `3d_visual`（三维与数字艺术），不要误放进 `ai_tech/ai_reverse` 或 `ai_tech/visual_design`。\n"
+            "   - 多 Agent 编程编排台/工作台（Orca、T3 Code、Cindy、Claude Code、Codex）-> 归入 `ai_tech/coding_proxy` 或 `ai_tech/agent_skills`，不要因文中用它配合做视频就归入 `ai_video`。\n"
+            "   - 建筑空间规划、城市设计、Rhino/CAD/结构工程计算书 -> 归入 `architecture`。\n"
+            "3. sub_category 必须是所选 domain 下的合法二级子方向 key，严禁跨领域混用。\n"
+            "4. 若现有资产包中有高度同主题/同项目的包（且 domain 一致），填入其 id 到 target_package_id；否则 target_package_id 留空。\n"
+            "5. 若需新建包，给出精炼直观的中文主题包名称 package_name（6-22字）与一句话简介 package_description。\n"
+            "6. 仅输出合法 JSON 对象，不要附加 markdown 解释。"
         )
         user_prompt = (
             f"【可选一级领域与二级子方向】\n"
@@ -604,7 +684,7 @@ class KnowledgePackageManager:
             return None
 
         domain = str(res.get("domain", "")).strip()
-        if domain not in PRIMARY_DOMAINS or domain == "inbox":
+        if domain not in PRIMARY_DOMAINS:
             return None
 
         valid_subs = PRIMARY_DOMAINS[domain].get("sub_categories", {})
@@ -617,7 +697,18 @@ class KnowledgePackageManager:
             sub_cat = next(iter(valid_subs.keys()))
 
         target_pkg = str(res.get("target_package_id", "") or "").strip()
-        if target_pkg:
+        if domain == "inbox":
+            if not (self.packages_dir / "inbox_quick_capture").exists():
+                self.create_package(
+                    package_id="inbox_quick_capture",
+                    name="临时待整理收件箱",
+                    description="新收藏待归档或跨领域的综合知识暂存",
+                    domain="inbox",
+                    sub_category="quick_capture",
+                    tags=["临时收藏", "待归档"],
+                )
+            target_pkg = "inbox_quick_capture"
+        elif target_pkg:
             pkg_meta = self.get_package(target_pkg)
             if not pkg_meta or pkg_meta.get("domain") != domain or target_pkg == "inbox_quick_capture":
                 target_pkg = ""
@@ -1110,11 +1201,12 @@ class KnowledgePackageManager:
 
         sources_list = meta.get("sources", [])
         source_rel = f"sources/{source_filename}"
-        # 避免同 URL 或同文件路径重复记录
+        item_canon_url = canonicalize_url(item.source_url) if item.source_url else ""
+        # 避免同 URL（含规范化后相同）或同文件路径重复记录
         sources_list = [
             s for s in sources_list
             if not (
-                (item.source_url and s.get("url") == item.source_url)
+                (item.source_url and (s.get("url") == item.source_url or (item_canon_url and canonicalize_url(s.get("url") or "") == item_canon_url)))
                 or s.get("file") == source_rel
             )
         ]

@@ -3,12 +3,14 @@ Hermes Knowledge Base Web Server & API
 提供本地可视化操作台：多级知识分层、全局检索、一键采集、多渠道知识库浏览、关键帧视觉预览、一键导出给 Cursor / Codex / Hermes
 """
 import logging
+import re
+import time
 from pathlib import Path
-from typing import Optional
+from typing import Dict, Optional, Tuple
 
 from fastapi import FastAPI, HTTPException, Request
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import HTMLResponse, JSONResponse
+from fastapi.responses import HTMLResponse, JSONResponse, StreamingResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel
 
@@ -74,6 +76,7 @@ class IngestRequest(BaseModel):
     new_sub_name: Optional[str] = None
     new_sub_icon: Optional[str] = None
     force_confirm: Optional[bool] = False
+    force_reingest: Optional[bool] = False
 
 class CopyRequest(BaseModel):
     text: str
@@ -132,6 +135,7 @@ class WeChatFavoriteRequest(BaseModel):
 class WeChatBatchRequest(BaseModel):
     urls: Optional[list] = None
     text: Optional[str] = None
+    force: Optional[bool] = False
 
 class LLMConfigRequest(BaseModel):
     provider: Optional[str] = None
@@ -212,7 +216,7 @@ def wechat_sync_batch(req: WeChatBatchRequest):
     already_queued_count = 0
     already_synced_count = 0
     for u in unique_urls:
-        status = wechat_sync.enqueue_url_detailed(u, channel="批量队列导入", force=False)
+        status = wechat_sync.enqueue_url_detailed(u, channel="批量队列导入", force=bool(req.force))
         if status == "queued":
             queued_count += 1
         elif status == "already_queued":
@@ -455,6 +459,20 @@ def get_package(package_id: str):
 def ingest_api(req: IngestRequest):
     try:
         import re
+        if not req.force_reingest:
+            existing = pm.find_existing_source_by_url(req.url)
+            if existing:
+                return {
+                    "success": True,
+                    "skipped": True,
+                    "already_exists": True,
+                    "title": existing.get("title") or "",
+                    "package_id": existing.get("package_id"),
+                    "package_name": existing.get("package_name"),
+                    "domain_name": existing.get("domain_name"),
+                    "sub_category_name": existing.get("sub_category_name"),
+                    "message": f"该链接已收录于「{existing.get('package_name')}」，已自动跳过（勾选“强制重新结构化”可重新解析）",
+                }
         item = dispatcher.dispatch(req.url)
 
         # 1. 用户允许创建新类别
@@ -581,6 +599,140 @@ def copy_api(req: CopyRequest):
 def get_clipboard_api():
     text = exporter.read_from_clipboard()
     return {"text": text}
+
+_BILI_STREAM_CACHE: Dict[str, Tuple[float, str]] = {}
+
+
+def _resolve_bilibili_stream_url(bvid: str, page: int = 1, force_refresh: bool = False) -> str:
+    """无盘提取 B站 高清 HTML5 MP4 流地址（绕过外链 iframe 412/禁止外链限制，零本地视频存储）"""
+    import httpx
+    from config import DEFAULT_USER_AGENT
+
+    cache_key = f"{bvid}_{page}"
+    now = time.monotonic()
+    if not force_refresh and cache_key in _BILI_STREAM_CACHE:
+        cached_ts, cached_url = _BILI_STREAM_CACHE[cache_key]
+        if now - cached_ts < 1800 and cached_url:
+            return cached_url
+
+    mobile_ua = (
+        "Mozilla/5.0 (iPhone; CPU iPhone OS 16_0 like Mac OS X) "
+        "AppleWebKit/605.1.15 (KHTML, like Gecko) Version/16.0 Mobile/15E148 Safari/604.1"
+    )
+    with httpx.Client(trust_env=False, follow_redirects=True, timeout=10.0) as client:
+        page_resp = client.get(
+            f"https://m.bilibili.com/video/{bvid}",
+            headers={"User-Agent": mobile_ua},
+        )
+        html_text = page_resp.text
+        if page > 1:
+            cid_match = (
+                re.search(rf'"page"\s*:\s*{page}\b[^}}]*"cid"\s*:\s*(\d+)', html_text)
+                or re.search(rf'"cid"\s*:\s*(\d+)[^}}]*"page"\s*:\s*{page}\b', html_text)
+                or re.search(r'"cid"\s*:\s*(\d+)', html_text)
+            )
+        else:
+            cid_match = re.search(r'"cid"\s*:\s*(\d+)', html_text)
+
+        if not cid_match:
+            raise HTTPException(status_code=404, detail="无法获取该 B站 视频的 cid")
+        cid = cid_match.group(1)
+
+        play_resp = client.get(
+            f"https://api.bilibili.com/x/player/playurl?bvid={bvid}&cid={cid}&qn=64&fnval=1&platform=html5&high_quality=1",
+            headers={
+                "User-Agent": DEFAULT_USER_AGENT,
+                "Referer": f"https://www.bilibili.com/video/{bvid}",
+            },
+        )
+        play_data = play_resp.json()
+        durl = (play_data.get("data") or {}).get("durl") or []
+        if play_data.get("code") != 0 or not durl:
+            raise HTTPException(status_code=502, detail=f"B站播放流解析失败: {play_data.get('message', 'unknown')}")
+
+        stream_url = durl[0]["url"]
+        _BILI_STREAM_CACHE[cache_key] = (now, stream_url)
+        return stream_url
+
+
+@app.get("/api/bilibili/stream")
+async def bilibili_stream_proxy(request: Request, bvid: str, p: int = 1):
+    """支持 HTTP Range 拖拽与章节定位的 B站 流式代理接口（纯内存转发，不写磁盘）"""
+    import httpx
+    from config import DEFAULT_USER_AGENT
+
+    clean_bvid = (bvid or "").strip()
+    if not re.match(r"^BV[a-zA-Z0-9]+$", clean_bvid):
+        raise HTTPException(status_code=400, detail="无效的 B站 BV 号")
+
+    stream_url = _resolve_bilibili_stream_url(clean_bvid, p)
+    upstream_headers = {
+        "User-Agent": DEFAULT_USER_AGENT,
+        "Referer": f"https://www.bilibili.com/video/{clean_bvid}",
+    }
+    range_header = request.headers.get("range")
+    if range_header:
+        upstream_headers["Range"] = range_header
+
+    client = httpx.AsyncClient(trust_env=False, follow_redirects=True, timeout=30.0)
+    upstream = None
+    try:
+        req = client.build_request("GET", stream_url, headers=upstream_headers)
+        upstream = await client.send(req, stream=True)
+        if upstream.status_code in (403, 410):
+            await upstream.aclose()
+            stream_url = _resolve_bilibili_stream_url(clean_bvid, p, force_refresh=True)
+            req = client.build_request("GET", stream_url, headers=upstream_headers)
+            upstream = await client.send(req, stream=True)
+    except Exception:
+        if upstream is not None:
+            await upstream.aclose()
+        await client.aclose()
+        raise
+
+    resp_headers = {
+        "Content-Type": upstream.headers.get("content-type", "video/mp4"),
+        "Accept-Ranges": "bytes",
+        "Cache-Control": "no-cache",
+    }
+    for h_key in ("content-length", "content-range"):
+        if h_key in upstream.headers:
+            resp_headers[h_key.title()] = upstream.headers[h_key]
+
+    async def _stream_iter():
+        try:
+            async for chunk in upstream.aiter_bytes(chunk_size=65536):
+                yield chunk
+        finally:
+            await upstream.aclose()
+            await client.aclose()
+
+    return StreamingResponse(
+        _stream_iter(),
+        status_code=upstream.status_code,
+        headers=resp_headers,
+    )
+
+
+@app.get("/api/resolve_video_url")
+def resolve_video_url(url: str):
+    """解析 b23.tv 等短链跳转后的真实视频链接（如 BV 号地址）"""
+    target = (url or "").strip()
+    if not target.startswith(("http://", "https://")):
+        return {"resolved_url": target}
+    try:
+        import httpx
+        from config import DEFAULT_USER_AGENT
+        with httpx.Client(
+            headers={"User-Agent": DEFAULT_USER_AGENT},
+            follow_redirects=True,
+            timeout=8.0,
+            trust_env=False,
+        ) as client:
+            resp = client.get(target)
+            return {"resolved_url": str(resp.url)}
+    except Exception:
+        return {"resolved_url": target}
 
 @app.get("/api/source_content/{package_id}")
 def get_source_content(package_id: str, file: str):
@@ -752,10 +904,14 @@ HTML_DASHBOARD = r"""
           </button>
         </div>
         <!-- 提交采集按钮 -->
-        <div class="md:col-span-2">
+        <div class="md:col-span-2 flex flex-col gap-1.5">
           <button id="btnIngest" onclick="handleIngest()" class="w-full btn-gradient hover:opacity-95 text-white py-2 rounded-xl text-xs font-semibold transition flex items-center justify-center gap-1.5 shadow">
             <i class="fa-solid fa-download"></i> 抓取并增量归包
           </button>
+          <label class="flex items-center justify-end gap-1.5 text-[10px] text-gray-400 cursor-pointer select-none pr-1" title="默认命中已收录链接会直接跳过；勾选后会忽略重复并重新抓取与大模型结构化">
+            <input type="checkbox" id="chkForceReingest" class="accent-indigo-500 w-3 h-3 cursor-pointer">
+            <span>强制重新结构化</span>
+          </label>
         </div>
       </div>
       <div id="ingestStatus" class="mt-2 text-xs hidden"></div>
@@ -856,7 +1012,7 @@ HTML_DASHBOARD = r"""
   </div>
 
   <!-- Video Player Modal (控制台内嵌免流播放器) -->
-  <div id="videoModal" class="fixed inset-0 bg-black/90 backdrop-blur-md z-50 hidden flex items-center justify-center p-4">
+  <div id="videoModal" class="fixed inset-0 bg-black/90 backdrop-blur-md z-[60] hidden flex items-center justify-center p-4">
     <div class="bg-gray-900 border border-gray-700 w-full max-w-4xl max-h-[92vh] rounded-2xl flex flex-col shadow-2xl overflow-hidden">
       <div class="flex justify-between items-center px-6 py-4 border-b border-gray-800 bg-gray-950/80">
         <div class="flex items-center gap-2.5">
@@ -867,7 +1023,7 @@ HTML_DASHBOARD = r"""
           <i class="fa-solid fa-xmark text-lg"></i>
         </button>
       </div>
-      <div id="videoPlayerContainer" class="p-6 overflow-y-auto flex-1 flex flex-col items-center justify-center min-h-[460px]">
+      <div id="videoPlayerContainer" class="p-6 overflow-y-auto flex-1 flex flex-col items-center justify-center">
       </div>
     </div>
   </div>
@@ -2364,13 +2520,15 @@ HTML_DASHBOARD = r"""
       try {
         const domain = document.getElementById('selectDomain').value;
         const subCategory = document.getElementById('selectSubCategory').value;
+        const forceReingest = document.getElementById('chkForceReingest')?.checked || false;
         const res = await fetch('/api/ingest', {
           method: 'POST',
           headers: {'Content-Type': 'application/json'},
           body: JSON.stringify({
             url, 
             domain: domain || null,
-            sub_category: subCategory || null
+            sub_category: subCategory || null,
+            force_reingest: forceReingest
           })
         });
         const data = await res.json();
@@ -2383,7 +2541,13 @@ HTML_DASHBOARD = r"""
           return;
         }
 
-        if (data.success) {
+        if (data.success && data.skipped) {
+          statusDiv.className = 'mt-2 text-xs text-amber-300 block';
+          statusDiv.innerText = `⏭️ ${data.message || `已收录《${data.title}》于「${data.package_name}」，自动跳过`}`;
+          showToast(`已收录于「${data.package_name}」，已自动跳过`);
+          urlInput.value = '';
+          if (data.package_id) selectPackage(data.package_id);
+        } else if (data.success) {
           statusDiv.className = 'mt-2 text-xs text-emerald-400 block';
           if (data.decomposed) {
             statusDiv.innerText = `成功原子化拆解《${data.title}》为 ${data.sub_items_count} 个独立项目实体，并已按领域多路定向归纳至对应资产包！Git: ${data.commit || 'ok'}`;
@@ -2462,32 +2626,89 @@ HTML_DASHBOARD = r"""
     }
 
     // 播放视频 (免流内嵌播放器)
-    function playVideo(url, encodedTitle) {
+    async function playVideo(url, encodedTitle) {
       const modal = document.getElementById('videoModal');
       const titleEl = document.getElementById('videoModalTitle');
       const playerContainer = document.getElementById('videoPlayerContainer');
-      const title = decodeURIComponent(encodedTitle);
+      const title = decodeURIComponent(encodedTitle || '');
       titleEl.innerText = title;
       modal.classList.remove('hidden');
 
-      // B站专属内嵌免流播放器 (零体积下载原片)
-      if (url.includes('bilibili.com') || url.includes('b23.tv')) {
-        const match = url.match(/(BV[a-zA-Z0-9]+)/i);
+      let resolvedUrl = url || '';
+      if (resolvedUrl.includes('b23.tv') && !/BV[a-zA-Z0-9]+/i.test(resolvedUrl)) {
+        playerContainer.innerHTML = '<div class="text-center py-12 text-gray-400 text-xs"><i class="fa-solid fa-spinner animate-spin text-xl mb-2 block"></i> 正在解析 B站 短链接...</div>';
+        try {
+          const r = await fetch(`/api/resolve_video_url?url=${encodeURIComponent(resolvedUrl)}`);
+          const rd = await r.json();
+          if (rd && rd.resolved_url) resolvedUrl = rd.resolved_url;
+        } catch (e) {}
+      }
+
+      // B站原生 HTML5 代理直连播放器 (绕过外链 iframe 412 拦截 + 支持章节定位 + 零本地视频存储)
+      if (resolvedUrl.includes('bilibili.com') || resolvedUrl.includes('b23.tv')) {
+        const match = resolvedUrl.match(/(BV[a-zA-Z0-9]+)/i);
         const bvid = match ? match[1] : '';
         if (bvid) {
+          let pageNum = '1';
+          let tSec = 0;
+          try {
+            const uObj = new URL(resolvedUrl);
+            pageNum = uObj.searchParams.get('p') || uObj.searchParams.get('page') || '1';
+            const rawT = parseInt(uObj.searchParams.get('t') || '0', 10);
+            if (!isNaN(rawT) && rawT > 0) tSec = rawT;
+          } catch (e) {}
+          const tBadge = tSec > 0 ? `<span class="text-[11px] text-amber-300 font-mono ml-2">⏱ 章节定位 ${Math.floor(tSec/60)}:${String(tSec%60).padStart(2,'0')}</span>` : '';
+          const streamSrc = `/api/bilibili/stream?bvid=${encodeURIComponent(bvid)}&p=${encodeURIComponent(pageNum)}`;
+
           playerContainer.innerHTML = `
-            <div class="w-full h-full flex flex-col items-center">
-              <div class="w-full aspect-video bg-black rounded-xl overflow-hidden border border-gray-800 shadow-2xl">
-                <iframe src="//player.bilibili.com/player.html?bvid=${bvid}&page=1&high_quality=1&danmaku=0&autoplay=1" 
-                  allowfullscreen="allowfullscreen" width="100%" height="100%" scrolling="no" frameborder="0" 
-                  sandbox="allow-top-navigation allow-same-origin allow-forms allow-scripts"></iframe>
+            <div class="w-full flex flex-col items-center">
+              <div id="biliVideoWrapper" class="w-full aspect-video bg-black rounded-xl overflow-hidden border border-gray-800 shadow-2xl relative flex items-center justify-center">
+                <video id="biliNativeVideo"
+                  src="${streamSrc}"
+                  controls
+                  autoplay
+                  playsinline
+                  preload="metadata"
+                  class="w-full h-full bg-black object-contain"></video>
               </div>
-              <div class="w-full flex justify-between items-center text-xs text-gray-400 mt-3 px-1">
-                <span class="flex items-center gap-1.5"><i class="fa-brands fa-bilibili text-pink-400"></i> Bilibili 官方高清免流播放器 (零本地大视频占用)</span>
-                <a href="${url}" target="_blank" class="hover:text-white text-indigo-400 flex items-center gap-1">在 B站 原站打开 <i class="fa-solid fa-arrow-up-right-from-square text-[10px]"></i></a>
+              <div class="w-full flex flex-wrap justify-between items-center gap-2 text-xs text-gray-400 mt-3 px-1">
+                <span class="flex items-center gap-1.5">
+                  <i class="fa-brands fa-bilibili text-pink-400"></i>
+                  B站高清本地代理直连播放器 (零本地视频存储)${tBadge}
+                </span>
+                <a href="${resolvedUrl}" target="_blank" rel="noopener noreferrer" class="hover:text-white text-indigo-400 flex items-center gap-1">
+                  在 B站 原站打开 <i class="fa-solid fa-arrow-up-right-from-square text-[10px]"></i>
+                </a>
               </div>
             </div>
           `;
+
+          const videoEl = document.getElementById('biliNativeVideo');
+          if (videoEl) {
+            if (tSec > 0) {
+              videoEl.addEventListener('loadedmetadata', () => {
+                try {
+                  if (videoEl.duration && tSec < videoEl.duration) {
+                    videoEl.currentTime = tSec;
+                  }
+                } catch (e) {}
+              }, { once: true });
+            }
+            videoEl.addEventListener('error', () => {
+              const wrapper = document.getElementById('biliVideoWrapper');
+              if (wrapper) {
+                wrapper.innerHTML = `
+                  <div class="p-6 text-center space-y-3">
+                    <div class="text-amber-400 text-sm font-semibold"><i class="fa-solid fa-triangle-exclamation mr-1"></i> B站视频流加载受限或暂不可用</div>
+                    <p class="text-xs text-gray-400">该视频可能仅限原站登录观看，点击下方按钮可直接在 B站 原站播放：</p>
+                    <a href="${resolvedUrl}" target="_blank" rel="noopener noreferrer" class="btn-gradient px-5 py-2 rounded-xl text-xs font-semibold text-white inline-flex items-center gap-1.5 shadow">
+                      <i class="fa-solid fa-arrow-up-right-from-square"></i> 在 B站 原站打开播放
+                    </a>
+                  </div>
+                `;
+              }
+            }, { once: true });
+          }
           return;
         }
       }
@@ -2530,8 +2751,17 @@ HTML_DASHBOARD = r"""
     }
 
     function closeVideoModal() {
+      const container = document.getElementById('videoPlayerContainer');
+      const vids = container ? container.querySelectorAll('video') : [];
+      vids.forEach(v => {
+        try {
+          v.pause();
+          v.removeAttribute('src');
+          v.load();
+        } catch (e) {}
+      });
       document.getElementById('videoModal').classList.add('hidden');
-      document.getElementById('videoPlayerContainer').innerHTML = '';
+      if (container) container.innerHTML = '';
     }
 
     // 关键帧放大检视
