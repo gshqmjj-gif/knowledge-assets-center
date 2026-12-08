@@ -16,6 +16,7 @@ from pydantic import BaseModel
 
 from config import PACKAGES_DIR, PRIMARY_DOMAINS
 from core.agent_exporter import AgentExporter
+from core.clawbot_client import WeChatClawBotManager
 from core.git_manager import GitManager
 from core.package_manager import KnowledgePackageManager
 from core.wechat_sync import WeChatSyncManager
@@ -38,6 +39,7 @@ exporter = AgentExporter(pm)
 git_mgr = GitManager()
 dispatcher = CrawlerDispatcher()
 wechat_sync = WeChatSyncManager(pm, dispatcher, git_mgr)
+clawbot = WeChatClawBotManager(pm=pm, wechat_sync=wechat_sync, exporter=exporter)
 
 @app.on_event("startup")
 def startup_wechat_sync():
@@ -143,6 +145,29 @@ class LLMConfigRequest(BaseModel):
     enabled: Optional[bool] = None
     base_url: Optional[str] = None
     model: Optional[str] = None
+
+class ClawbotToggleRequest(BaseModel):
+    enable: bool
+
+@app.get("/api/clawbot/status")
+def get_clawbot_status_api():
+    return clawbot.get_status()
+
+@app.post("/api/clawbot/qr/start")
+def start_clawbot_qr_api():
+    return clawbot.start_qr_login()
+
+@app.get("/api/clawbot/qr/status")
+def poll_clawbot_qr_api(qrcode: str):
+    return clawbot.poll_qr_status(qrcode)
+
+@app.post("/api/clawbot/toggle")
+def toggle_clawbot_api(req: ClawbotToggleRequest):
+    return clawbot.toggle(req.enable)
+
+@app.post("/api/clawbot/unbind")
+def unbind_clawbot_api():
+    return clawbot.unbind()
 
 @app.get("/api/llm/config")
 def get_llm_config_api():
@@ -584,6 +609,10 @@ def export_api(package_id: str, target: str = "cursor"):
             content = exporter.export_for_codex(package_id)
         elif target == "hermes":
             content = exporter.export_for_hermes(package_id)
+        elif target == "antigravity":
+            content = exporter.export_for_antigravity(package_id)
+        elif target == "qoder":
+            content = exporter.export_for_qoder(package_id)
         else:
             raise HTTPException(status_code=400, detail="Invalid target agent")
         return {"content": content, "target": target}
@@ -840,6 +869,13 @@ HTML_DASHBOARD = r"""
 
       <!-- Right Actions & Status Badges -->
       <div class="flex items-center space-x-3 shrink-0 text-xs">
+        <!-- WeChat ClawBot Direct Integration Pill -->
+        <button onclick="openClawbotModal()" id="clawbotNavBtn" class="flex items-center gap-1.5 px-3 py-1.5 rounded-xl text-xs font-medium border border-gray-700 bg-gray-900/90 text-gray-300 hover:bg-gray-800 transition shadow" title="扫码直连微信 ClawBot（无需 WorkBuddy、无需公网穿透）">
+          <span id="clawbotNavDot" class="w-2 h-2 rounded-full bg-gray-500"></span>
+          <i class="fa-brands fa-weixin text-emerald-400"></i>
+          <span id="clawbotNavLabel">微信 Bot</span>
+        </button>
+
         <!-- Multi-Provider LLM API Config Pill -->
         <button onclick="openLlmConfigModal()" id="llmConfigNavBtn" class="flex items-center gap-1.5 px-3 py-1.5 rounded-xl text-xs font-medium border border-gray-700 bg-gray-900/90 text-gray-300 hover:bg-gray-800 transition shadow" title="配置大模型 API（预设10种服务商）">
           <span id="llmConfigStatusDot" class="w-2 h-2 rounded-full bg-gray-500"></span>
@@ -1647,6 +1683,87 @@ HTML_DASHBOARD = r"""
     </div>
   </div>
 
+  <!-- WeChat ClawBot Modal (直连个人微信 ClawBot) -->
+  <div id="clawbotModal" class="fixed inset-0 bg-black/85 backdrop-blur-md z-50 hidden flex items-center justify-center p-4">
+    <div class="bg-gray-900 border border-emerald-500/40 w-full max-w-lg rounded-2xl flex flex-col shadow-2xl overflow-hidden">
+      <div class="flex justify-between items-center px-6 py-4 border-b border-gray-800 bg-gray-950/90">
+        <div>
+          <h3 class="text-sm font-bold text-white flex items-center gap-2">
+            <i class="fa-brands fa-weixin text-emerald-400 text-base"></i> 微信 ClawBot 直连中枢
+          </h3>
+          <p class="text-[11px] text-gray-400 mt-0.5">内置腾讯官方 iLink 协议 · 免开 WorkBuddy、免公网穿透、转发即入库</p>
+        </div>
+        <button onclick="closeClawbotModal()" class="text-gray-400 hover:text-white p-1 rounded-lg">
+          <i class="fa-solid fa-xmark"></i>
+        </button>
+      </div>
+      <div class="p-6 space-y-4 text-xs text-gray-200 max-h-[75vh] overflow-y-auto">
+        <!-- Unbound / Expired QR View -->
+        <div id="clawbotQrSection" class="space-y-4">
+          <div class="bg-amber-950/30 border border-amber-800/50 rounded-xl px-3.5 py-2.5 text-[11px] text-amber-200 leading-relaxed">
+            <i class="fa-solid fa-circle-info mr-1"></i>
+            注意：同一微信号同时只能在线 1 个 ClawBot（与 WorkBuddy 绑定互斥）。若此前绑定过其他端，此处扫码后将由本知识库接管微信转发。
+          </div>
+          <div id="clawbotQrBox" class="flex flex-col items-center justify-center bg-gray-950/80 border border-gray-800 rounded-xl p-5 min-h-[220px]">
+            <p class="text-gray-400 text-xs mb-3">点击下方按钮生成绑定二维码，使用手机微信扫码授权</p>
+            <button id="btnStartClawbotQr" onclick="startClawbotQr()" class="btn-gradient px-4 py-2 rounded-xl text-xs font-semibold text-white shadow flex items-center gap-1.5">
+              <i class="fa-solid fa-qrcode"></i> 生成微信扫码二维码
+            </button>
+            <img id="clawbotQrImg" src="" alt="微信扫码二维码" class="hidden w-48 h-48 bg-white p-2 rounded-xl shadow-lg my-2">
+            <div id="clawbotQrStatusText" class="text-[11px] text-indigo-300 mt-2 hidden"></div>
+          </div>
+        </div>
+
+        <!-- Bound Status View -->
+        <div id="clawbotBoundSection" class="hidden space-y-4">
+          <div class="bg-gray-950/80 border border-gray-800 rounded-xl p-4 space-y-2.5">
+            <div class="flex items-center justify-between">
+              <span class="text-gray-400">运行状态:</span>
+              <span id="clawbotStateBadge" class="px-2 py-0.5 rounded-full text-[11px] font-semibold bg-emerald-950 text-emerald-300 border border-emerald-700/60">运行中</span>
+            </div>
+            <div class="flex items-center justify-between">
+              <span class="text-gray-400">Bot 标识:</span>
+              <span id="clawbotIdText" class="font-mono text-gray-200">-</span>
+            </div>
+            <div class="flex items-center justify-between">
+              <span class="text-gray-400">绑定时间:</span>
+              <span id="clawbotBoundAtText" class="font-mono text-gray-400">-</span>
+            </div>
+            <div class="flex items-center justify-between">
+              <span class="text-gray-400">最近心跳 / 处理数:</span>
+              <span id="clawbotHeartbeatText" class="font-mono text-gray-300">-</span>
+            </div>
+            <div id="clawbotLastErrorBox" class="hidden text-[11px] text-rose-300 bg-rose-950/40 border border-rose-800/60 rounded-lg px-2.5 py-1.5"></div>
+          </div>
+
+          <div class="flex items-center gap-2">
+            <button id="btnToggleClawbot" onclick="toggleClawbot()" class="flex-1 py-2 rounded-xl text-xs font-semibold border transition"></button>
+            <button onclick="startClawbotQr(true)" class="px-3 py-2 rounded-xl text-xs bg-gray-800 hover:bg-gray-700 text-gray-200 border border-gray-700 transition">重新扫码</button>
+            <button onclick="unbindClawbot()" class="px-3 py-2 rounded-xl text-xs bg-rose-950/60 hover:bg-rose-900/70 text-rose-300 border border-rose-800/60 transition">解绑 Bot</button>
+          </div>
+
+          <div class="bg-indigo-950/30 border border-indigo-800/40 rounded-xl p-3.5 text-[11px] text-indigo-200 space-y-1">
+            <div class="font-semibold text-white mb-1"><i class="fa-solid fa-paper-plane text-indigo-400 mr-1"></i> 手机微信直接发指令即可使用：</div>
+            <div>• 直接转发/粘贴公众号、B站、网页链接 → 自动查重、抓图、大模型分类并微信回执</div>
+            <div>• 发送 <code class="bg-black/40 px-1.5 py-0.5 rounded">强制 链接</code> → 忽略去重强制重新结构化</div>
+            <div>• 发送 <code class="bg-black/40 px-1.5 py-0.5 rounded">查 关键词</code> 或 <code class="bg-black/40 px-1.5 py-0.5 rounded">状态</code> → 检索知识库或查看统计</div>
+          </div>
+
+          <div>
+            <div class="text-[11px] font-semibold text-gray-400 mb-1.5">最近微信处理动态:</div>
+            <div id="clawbotEventsList" class="space-y-1.5 max-h-36 overflow-y-auto text-[11px] text-gray-300 bg-gray-950/60 border border-gray-800 rounded-xl p-2.5">
+              <div class="text-gray-500 text-center py-2">暂无处理记录</div>
+            </div>
+          </div>
+        </div>
+      </div>
+      <div class="px-6 py-3 border-t border-gray-800 bg-gray-950/90 flex justify-between items-center text-[10px] text-gray-500">
+        <span>凭证仅存于本地 local_clawbot_config.json（已屏蔽 Git 同步）</span>
+        <button onclick="closeClawbotModal()" class="px-3 py-1 rounded-lg bg-gray-800 hover:bg-gray-700 text-gray-300 text-xs">关闭</button>
+      </div>
+    </div>
+  </div>
+
   <script>
     let taxonomyData = null;
     let currentDomain = 'all';
@@ -2165,6 +2282,12 @@ HTML_DASHBOARD = r"""
                 </button>
                 <button onclick="exportToAgent('${p.id}', 'hermes')" class="bg-emerald-600 hover:bg-emerald-700 text-white px-2.5 py-1.5 rounded-lg text-xs font-medium flex items-center gap-1 shadow" title="派发给 Hermes Agent">
                   <i class="fa-solid fa-brain"></i> Hermes
+                </button>
+                <button onclick="exportToAgent('${p.id}', 'antigravity')" class="bg-sky-600 hover:bg-sky-500 text-white px-2.5 py-1.5 rounded-lg text-xs font-medium flex items-center gap-1 shadow" title="复制为 Antigravity 知识注入包">
+                  <i class="fa-solid fa-rocket"></i> Antigravity
+                </button>
+                <button onclick="exportToAgent('${p.id}', 'qoder')" class="bg-amber-600 hover:bg-amber-500 text-white px-2.5 py-1.5 rounded-lg text-xs font-medium flex items-center gap-1 shadow" title="复制为 Qoder / Quest Mode 工程规范上下文">
+                  <i class="fa-solid fa-terminal"></i> Qoder
                 </button>
                 <button onclick="deletePackage(null, '${p.id}', '${p.name.replace(/'/g, "\\'")}')" class="bg-gray-800 hover:bg-rose-950 text-gray-400 hover:text-rose-400 px-2 py-1.5 rounded-lg text-xs font-medium border border-gray-700 transition" title="删除此资产包">
                   <i class="fa-regular fa-trash-can"></i>
@@ -2849,15 +2972,34 @@ HTML_DASHBOARD = r"""
 
     // 9. 一键派发给 Agent
     async function exportToAgent(pkgId, target) {
+      const labelMap = {
+        cursor: 'Cursor',
+        codex: 'Codex',
+        hermes: 'Hermes',
+        antigravity: 'Antigravity',
+        qoder: 'Qoder',
+      };
       try {
         const res = await fetch(`/api/export/${pkgId}?target=${target}`);
         const data = await res.json();
-        await fetch('/api/copy', {
-          method: 'POST',
-          headers: {'Content-Type': 'application/json'},
-          body: JSON.stringify({text: data.content})
-        });
-        showToast(`已生成并复制专用于 ${target.toUpperCase()} 的知识上下文！直接在项目中粘贴即可。`);
+        if (!res.ok || !data.content) {
+          throw new Error(data.detail || '生成导出内容失败');
+        }
+        let copied = false;
+        try {
+          const cpRes = await fetch('/api/copy', {
+            method: 'POST',
+            headers: {'Content-Type': 'application/json'},
+            body: JSON.stringify({text: data.content})
+          });
+          const cpData = await cpRes.json();
+          copied = !!cpData.success;
+        } catch (e) {}
+        if (!copied && navigator.clipboard && navigator.clipboard.writeText) {
+          await navigator.clipboard.writeText(data.content);
+        }
+        const label = labelMap[target] || target.toUpperCase();
+        showToast(`已生成并复制专用于 ${label} 的知识上下文！直接在项目中粘贴即可。`);
       } catch (e) {
         showToast('导出失败: ' + e, false);
       }
@@ -3990,14 +4132,225 @@ HTML_DASHBOARD = r"""
         closePromotePackageModal();
         closeWechatSyncModal();
         closeLlmConfigModal();
+        closeClawbotModal();
       }
     });
+
+    // --- 21. 微信 ClawBot 内置直连管理 ---
+    let clawbotState = null;
+    let clawbotQrPollActive = false;
+    let clawbotQrAbortCtrl = null;
+
+    async function loadClawbotStatus() {
+      try {
+        const res = await fetch('/api/clawbot/status');
+        const st = await res.json();
+        clawbotState = st;
+
+        const dot = document.getElementById('clawbotNavDot');
+        const label = document.getElementById('clawbotNavLabel');
+        const btn = document.getElementById('clawbotNavBtn');
+
+        if (st.state === 'running') {
+          dot.className = 'w-2 h-2 rounded-full bg-emerald-400 animate-pulse';
+          label.innerText = '微信 Bot 在线';
+          btn.className = 'flex items-center gap-1.5 px-3 py-1.5 rounded-xl text-xs font-medium border border-emerald-700/70 bg-emerald-950/60 text-emerald-200 hover:bg-emerald-900/60 transition shadow';
+        } else if (st.state === 'expired') {
+          dot.className = 'w-2 h-2 rounded-full bg-amber-400';
+          label.innerText = '微信 Bot 需重连';
+          btn.className = 'flex items-center gap-1.5 px-3 py-1.5 rounded-xl text-xs font-medium border border-amber-700/70 bg-amber-950/50 text-amber-200 hover:bg-amber-900/50 transition shadow';
+        } else if (st.bound && st.state === 'paused') {
+          dot.className = 'w-2 h-2 rounded-full bg-gray-400';
+          label.innerText = '微信 Bot 已暂停';
+          btn.className = 'flex items-center gap-1.5 px-3 py-1.5 rounded-xl text-xs font-medium border border-gray-700 bg-gray-900/90 text-gray-300 hover:bg-gray-800 transition shadow';
+        } else {
+          dot.className = 'w-2 h-2 rounded-full bg-gray-500';
+          label.innerText = '微信 Bot 未绑定';
+          btn.className = 'flex items-center gap-1.5 px-3 py-1.5 rounded-xl text-xs font-medium border border-gray-700 bg-gray-900/90 text-gray-300 hover:bg-gray-800 transition shadow';
+        }
+
+        if (!document.getElementById('clawbotModal').classList.contains('hidden')) {
+          renderClawbotModal();
+        }
+      } catch (e) {
+        console.warn('loadClawbotStatus failed:', e);
+      }
+    }
+
+    function renderClawbotModal(forceQrMode = false) {
+      const st = clawbotState || {};
+      const qrSec = document.getElementById('clawbotQrSection');
+      const boundSec = document.getElementById('clawbotBoundSection');
+
+      if (!forceQrMode && st.bound && st.state !== 'expired') {
+        qrSec.classList.add('hidden');
+        boundSec.classList.remove('hidden');
+
+        const badge = document.getElementById('clawbotStateBadge');
+        if (st.state === 'running') {
+          badge.className = 'px-2 py-0.5 rounded-full text-[11px] font-semibold bg-emerald-950 text-emerald-300 border border-emerald-700/60';
+          badge.innerText = '● 长轮询在线';
+        } else {
+          badge.className = 'px-2 py-0.5 rounded-full text-[11px] font-semibold bg-gray-800 text-gray-300 border border-gray-700';
+          badge.innerText = '已暂停';
+        }
+
+        document.getElementById('clawbotIdText').innerText = st.bot_id_masked || '-';
+        document.getElementById('clawbotBoundAtText').innerText = st.bound_at || '-';
+        document.getElementById('clawbotHeartbeatText').innerText = `${st.last_poll_ok_at || '等待首次心跳'} · 已处理 ${st.handled_count || 0} 条`;
+
+        const errBox = document.getElementById('clawbotLastErrorBox');
+        if (st.last_error) {
+          errBox.innerText = '最近提示: ' + st.last_error;
+          errBox.classList.remove('hidden');
+        } else {
+          errBox.classList.add('hidden');
+        }
+
+        const toggleBtn = document.getElementById('btnToggleClawbot');
+        if (st.enabled) {
+          toggleBtn.className = 'flex-1 py-2 rounded-xl text-xs font-semibold border border-amber-700/70 bg-amber-950/40 hover:bg-amber-900/50 text-amber-200 transition';
+          toggleBtn.innerText = '暂停后台接收';
+        } else {
+          toggleBtn.className = 'flex-1 py-2 rounded-xl text-xs font-semibold border border-emerald-700/70 bg-emerald-950/60 hover:bg-emerald-900/60 text-emerald-200 transition';
+          toggleBtn.innerText = '开启后台接收';
+        }
+
+        const evList = document.getElementById('clawbotEventsList');
+        const events = st.recent_events || [];
+        if (events.length === 0) {
+          evList.innerHTML = '<div class="text-gray-500 text-center py-2">暂无处理记录</div>';
+        } else {
+          evList.innerHTML = events.map(ev => `
+            <div class="flex items-start justify-between gap-2 border-b border-gray-800/70 pb-1 last:border-0">
+              <span class="truncate text-gray-200">${ev.summary}</span>
+              <span class="text-[10px] font-mono text-gray-500 shrink-0">${ev.time}</span>
+            </div>
+          `).join('');
+        }
+      } else {
+        boundSec.classList.add('hidden');
+        qrSec.classList.remove('hidden');
+      }
+    }
+
+    async function openClawbotModal() {
+      document.getElementById('clawbotModal').classList.remove('hidden');
+      await loadClawbotStatus();
+      renderClawbotModal();
+    }
+
+    function stopClawbotQrPoll() {
+      clawbotQrPollActive = false;
+      if (clawbotQrAbortCtrl) {
+        try { clawbotQrAbortCtrl.abort(); } catch (e) {}
+        clawbotQrAbortCtrl = null;
+      }
+    }
+
+    function closeClawbotModal() {
+      stopClawbotQrPoll();
+      document.getElementById('clawbotModal').classList.add('hidden');
+    }
+
+    async function runClawbotQrPollLoop(qrId, statusText) {
+      clawbotQrPollActive = true;
+      while (clawbotQrPollActive) {
+        try {
+          clawbotQrAbortCtrl = new AbortController();
+          const pr = await fetch(`/api/clawbot/qr/status?qrcode=${encodeURIComponent(qrId)}`, {
+            signal: clawbotQrAbortCtrl.signal
+          });
+          if (!clawbotQrPollActive) break;
+          const ps = await pr.json();
+          if (ps.status === 'scaned') {
+            statusText.className = 'text-[11px] text-amber-300 mt-2 font-semibold';
+            statusText.innerText = '✅ 已扫码！请在手机微信点击「确认登录」...';
+          } else if (ps.status === 'confirmed') {
+            stopClawbotQrPoll();
+            statusText.className = 'text-[11px] text-emerald-300 mt-2 font-semibold';
+            statusText.innerText = '🎉 绑定成功！后台长轮询已自动启动';
+            showToast('微信 ClawBot 绑定成功！');
+            await loadClawbotStatus();
+            renderClawbotModal(false);
+            break;
+          } else if (ps.status === 'expired') {
+            stopClawbotQrPoll();
+            statusText.className = 'text-[11px] text-rose-300 mt-2';
+            statusText.innerText = '二维码已过期，请点击上方按钮重新生成';
+            break;
+          }
+        } catch (err) {
+          if (!clawbotQrPollActive || (err && err.name === 'AbortError')) break;
+          await new Promise(r => setTimeout(r, 1500));
+        }
+      }
+    }
+
+    async function startClawbotQr(forceQrView = false) {
+      stopClawbotQrPoll();
+      if (forceQrView) renderClawbotModal(true);
+
+      const btn = document.getElementById('btnStartClawbotQr');
+      const img = document.getElementById('clawbotQrImg');
+      const statusText = document.getElementById('clawbotQrStatusText');
+
+      btn.disabled = true;
+      btn.innerHTML = '<i class="fa-solid fa-spinner animate-spin"></i> 正在向微信申请二维码...';
+      statusText.classList.remove('hidden');
+      statusText.innerText = '正在请求腾讯 iLink 登录二维码...';
+
+      try {
+        const res = await fetch('/api/clawbot/qr/start', { method: 'POST' });
+        const data = await res.json();
+        if (!data.success || !data.qr_data_url) {
+          throw new Error(data.message || '获取二维码失败');
+        }
+        img.src = data.qr_data_url;
+        img.classList.remove('hidden');
+        statusText.className = 'text-[11px] text-indigo-300 mt-2';
+        statusText.innerText = '请使用手机微信扫描上方二维码并确认登录（等待扫码...）';
+        btn.innerHTML = '<i class="fa-solid fa-rotate"></i> 刷新二维码';
+
+        runClawbotQrPollLoop(data.qrcode, statusText);
+      } catch (e) {
+        statusText.className = 'text-[11px] text-rose-300 mt-2';
+        statusText.innerText = '申请二维码失败: ' + e.message;
+        btn.innerHTML = '<i class="fa-solid fa-qrcode"></i> 重试生成二维码';
+      } finally {
+        btn.disabled = false;
+      }
+    }
+
+    async function toggleClawbot() {
+      const nextEnable = !(clawbotState && clawbotState.enabled);
+      await fetch('/api/clawbot/toggle', {
+        method: 'POST',
+        headers: {'Content-Type': 'application/json'},
+        body: JSON.stringify({ enable: nextEnable })
+      });
+      await loadClawbotStatus();
+      renderClawbotModal();
+      showToast(nextEnable ? '微信 Bot 已开启后台接收' : '微信 Bot 已暂停接收');
+    }
+
+    async function unbindClawbot() {
+      if (!confirm('确定要解绑当前微信 ClawBot 吗？解绑后可重新扫码绑定或切换回其他端。')) return;
+      stopClawbotQrPoll();
+      await fetch('/api/clawbot/unbind', { method: 'POST' });
+      document.getElementById('clawbotQrImg').classList.add('hidden');
+      document.getElementById('clawbotQrStatusText').classList.add('hidden');
+      await loadClawbotStatus();
+      renderClawbotModal(true);
+      showToast('已解绑微信 ClawBot');
+    }
 
     window.onload = async () => {
       await loadTaxonomy();
       await loadPackages();
       await loadWechatSyncStatus();
       await loadLlmConfigStatus();
+      await loadClawbotStatus();
     };
   </script>
 </body>

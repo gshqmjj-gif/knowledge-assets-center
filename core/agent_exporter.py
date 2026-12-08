@@ -230,6 +230,100 @@ updated_at: {pkg.get('updated_at')}
 """
         return hermes_content
 
+    def _collect_package_bundle(self, package_id: str) -> Dict[str, Any]:
+        """提取资产包的元数据、提炼上下文、代码片段与来源清单供各 Agent 导出模板复用"""
+        pkg = self.pm.get_package(package_id)
+        if not pkg:
+            raise ValueError(f"资产包不存在: {package_id}")
+
+        pkg_dir = Path(pkg.get("path"))
+        agent_ctx_file = pkg_dir / "AGENT_CONTEXT.md"
+        summary_file = pkg_dir / "SUMMARY.md"
+
+        ctx_content = ""
+        if agent_ctx_file.exists():
+            ctx_content = agent_ctx_file.read_text(encoding="utf-8")
+        elif summary_file.exists():
+            ctx_content = summary_file.read_text(encoding="utf-8")
+
+        snippets_text: List[str] = []
+        snippets_dir = pkg_dir / "snippets"
+        if snippets_dir.exists():
+            for sf in sorted(snippets_dir.iterdir())[:5]:
+                if sf.is_file():
+                    try:
+                        c = sf.read_text(encoding="utf-8")
+                        snippets_text.append(f"### {sf.name}\n```\n{c[:1000]}\n```")
+                    except Exception:
+                        pass
+
+        sources_list = [
+            f"- **{s.get('title')}** (`{s.get('file')}`) — {s.get('url') or 'local'}"
+            for s in pkg.get("sources", [])[:12]
+        ]
+
+        return {
+            "pkg": pkg,
+            "pkg_dir": pkg_dir,
+            "ctx_content": ctx_content,
+            "snippets_block": "\n".join(snippets_text) if snippets_text else "> (无独立代码片段)",
+            "sources_block": "\n".join(sources_list) if sources_list else "> (无来源记录)",
+        }
+
+    def export_for_antigravity(self, package_id: str) -> str:
+        """生成适用于 Google Antigravity Agent 的结构化工程知识注入包"""
+        bundle = self._collect_package_bundle(package_id)
+        pkg = bundle["pkg"]
+        pkg_dir = bundle["pkg_dir"]
+
+        return f"""<ANTIGRAVITY_KNOWLEDGE_PACKAGE>
+package_id: {package_id}
+name: {pkg.get('name')}
+domain: {pkg.get('domain_name', pkg.get('domain'))} > {pkg.get('sub_category_name', pkg.get('sub_category'))}
+local_path: {pkg_dir}
+tags: {', '.join(pkg.get('tags', []))}
+updated_at: {pkg.get('updated_at')}
+
+## Distilled Knowledge & Pitfalls
+{bundle['ctx_content']}
+
+## Reference Code Snippets
+{bundle['snippets_block']}
+
+## Local Sources & Original Links
+{bundle['sources_block']}
+
+[INSTRUCTIONS FOR ANTIGRAVITY]:
+1. Treat the architecture patterns, constraints, and pitfalls above as primary technical context for this task.
+2. If deeper implementation details or screenshots are needed, inspect the local markdown/asset files directly under `{pkg_dir}`.
+3. Verify any generated or modified code with the appropriate build/test commands before reporting completion.
+</ANTIGRAVITY_KNOWLEDGE_PACKAGE>"""
+
+    def export_for_qoder(self, package_id: str) -> str:
+        """生成适用于 Alibaba Qoder IDE / Quest Mode 的项目知识库与任务规范上下文"""
+        bundle = self._collect_package_bundle(package_id)
+        pkg = bundle["pkg"]
+
+        return f"""# Qoder Project Knowledge & Quest Spec Context: {pkg.get('name')}
+
+> **Asset Package**: `{package_id}` | **Category**: {pkg.get('domain_name', pkg.get('domain'))} / {pkg.get('sub_category_name', pkg.get('sub_category'))}
+> **Tags**: {', '.join(pkg.get('tags', []))} | **Local Repo Path**: `{bundle['pkg_dir']}`
+
+## 1. Distilled Engineering Matrix & Best Practices
+{bundle['ctx_content']}
+
+## 2. Reusable Snippets & Commands
+{bundle['snippets_block']}
+
+## 3. Referenced Sources
+{bundle['sources_block']}
+
+## 4. Qoder Execution Directives (Ask / Agent / Quest Mode)
+- Follow the verified tech stack, dependency constraints, and pitfall workarounds documented above.
+- Reuse established commands and code structures instead of re-inventing ad-hoc setups.
+- After implementing changes, run end-to-end verification against the constraints listed in this spec.
+"""
+
     def copy_to_clipboard(self, text: str) -> bool:
         """一键复制到 macOS 剪贴板 (pbcopy)"""
         try:
